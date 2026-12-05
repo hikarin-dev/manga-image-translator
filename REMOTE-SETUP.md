@@ -18,6 +18,12 @@ infrastructure setup you do by hand.
 - **Access token**: when `MT_ACCESS_TOKEN` is set, external requests must send it in an
   `X-Access-Token` header (the app's Settings → Translation → "Server access token"
   field). Local requests never need it.
+- **Account keys** (off unless set): with `MT_ACCOUNT_URL` (the account service's API, e.g.
+  `https://translate.example.org/account/api`) and `MT_ACCOUNT_SECRET` (the value of its
+  `SERVER_SECRET`) in `.env`, a key beginning `shiori_` that is none of the named keys is
+  asked about there and its jobs are recorded as `acct:<id>`. Answers are kept five minutes;
+  if the account service is down, a kept answer stands in for six hours and a key not seen
+  before gets 503. Named keys and `MT_ACCESS_TOKEN` work as before (`server/account_keys.py`).
 - **Input limits (external only)**: 150 pages/job, 8MB/page, 120MB/request, uploads must
   actually be images. The app splits >80MB galleries into multiple requests automatically
   (Cloudflare caps request bodies at 100MB).

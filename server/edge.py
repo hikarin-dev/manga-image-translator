@@ -18,6 +18,7 @@ Local requests are untouched — the local app keeps the full API and no limits.
 
 Config comes from the environment (the repo's gitignored .env is loaded on import):
   MT_ACCESS_TOKEN        shared secret required from external clients (empty = off)
+  MT_ACCOUNT_URL, MT_ACCOUNT_SECRET   account keys as well (account_keys.py; empty = off)
   MT_ALLOWED_ORIGINS     comma-separated CORS origins for browser clients
   MT_MAX_BODY_MB         per-request body cap for external requests   (default 120)
   MT_MAX_PAGE_MB         per-page byte cap for external uploads       (default 8)
@@ -44,6 +45,8 @@ if not logger.handlers:
 
 from dotenv import load_dotenv
 load_dotenv()
+
+from server import account_keys
 
 ACCESS_TOKEN = (os.getenv('MT_ACCESS_TOKEN') or '').strip()
 
@@ -226,8 +229,17 @@ class EdgeGate:
                 return await self.app(scope, receive, send)
             if path not in PUBLIC_PATHS:
                 return await self._reject(send, 404, 'Not found')
-            if ACCESS_KEYS:
-                key = resolve_key(headers.get('x-access-token', ''))
+            if ACCESS_KEYS or account_keys.KEYS.enabled:
+                presented = headers.get('x-access-token', '')
+                key = resolve_key(presented)
+                if key is None:
+                    # Not one of the named keys: it may be an account's (account_keys.py).
+                    try:
+                        key = await account_keys.KEYS.resolve(presented)
+                    except account_keys.Suspended:
+                        return await self._reject(send, 403, 'account suspended')
+                    except account_keys.Unavailable:
+                        return await self._reject(send, 503, 'account service unavailable, try again shortly')
                 if key is None:
                     return await self._reject(send, 401, 'access token missing or wrong')
                 state['key'] = key
