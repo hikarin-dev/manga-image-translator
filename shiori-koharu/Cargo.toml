@@ -1,0 +1,122 @@
+[package]
+name = "shiori-koharu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Python integration of the commit-pinned Koharu pipeline"
+publish = false
+
+[lib]
+name = "shiori_koharu"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = { workspace = true }
+koharu-ml = { workspace = true }
+koharu-pipeline = { workspace = true }
+koharu-runtime = { workspace = true }
+koharu-scene = { workspace = true }
+serde_json = { workspace = true }
+image = { workspace = true }
+kurbo = { workspace = true }
+rayon = { workspace = true }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+
+[workspace]
+members = [".", "vendor/*", "shims/*"]
+resolver = "3"
+
+# The vendored crates take these from the workspace, as they do upstream.
+[workspace.package]
+version = "0.117.3"
+edition = "2024"
+description = "Manga translation tools"
+license = "MIT OR Apache-2.0"
+authors = [
+    "Mayo Takanashi <mayo@linux.com>",
+    "Wangchong Zhou <fffonion@gmail.com>",
+]
+readme = "README.md"
+homepage = "https://koharu.rs"
+repository = "https://github.com/koharu-rs/koharu"
+keywords = ["manga", "ocr", "translation", "deep_learning", "computer_vision"]
+publish = false
+
+[workspace.dependencies]
+koharu-leptonica = { path = "vendor/koharu-leptonica" }
+koharu-ml = { path = "vendor/koharu-ml" }
+koharu-pipeline = { path = "vendor/koharu-pipeline" }
+koharu-renderer = { path = "vendor/koharu-renderer" }
+koharu-scene = { path = "vendor/koharu-scene" }
+# Ours, under upstream's names: the little of each the vendored crates use.
+koharu-config = { path = "shims/koharu-config" }
+koharu-runtime = { path = "shims/koharu-runtime" }
+
+# >>> upstream [workspace.dependencies], external ones (tools/vendor.py writes this block)
+anyhow = "1.0.104"
+blake3 = "1.8.7"
+bytesize = "2.7.0"
+color = "0.3.3"
+criterion = { version = "0.8.2", features = ["html_reports"] }
+derive_more = { version = "2.1.1", features = ["display", "from", "from_str"] }
+flate2 = { version = "1.1.11", features = ["zlib-rs"] }
+fontique = "0.14.0"
+fs-err = { version = "3.3.2", features = ["tokio"] }
+glifo = "0.5.0"
+harfrust = "0.16.0"
+hypher = "0.1.8"
+icu_experimental = { version = "0.7.0", default-features = false, features = ["compiled_data"] }
+icu_locale = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "2.4.0", features = ["alloc", "serde"] }
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "2.4.0", features = ["compiled_data"] }
+icu_segmenter = { version = "2.4.0", features = ["compiled_data", "unstable"] }
+image = "0.25.10"
+imageproc = "0.27.0"
+imbl = { version = "7.0.2", features = ["serde"] }
+indoc = "2.0.8"
+jieba-rs = "0.12.0"
+json-patch = { version = "5.0.0", default-features = false }
+jsonptr = "0.8.2"
+kurbo = "0.13.1"
+nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
+parking_lot = "0.13.0"
+petgraph = "0.8.3"
+pollster = "1.0.1"
+pyvi = { git = "https://github.com/koharu-rs/pyvi", rev = "37f5c15eb69f14ddae55378278b53b31bbe93ebc" }
+quick_cache = "0.7.0"
+rayon = "1.12.0"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+schemars = { version = "1.2.3", features = ["chrono04", "indexmap2", "uuid1"] }
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+serde_json_canonicalizer = "0.4.1"
+serde_path_to_error = "0.1.20"
+serde_rusqlite = "0.44.0"
+serde_with = { version = "3.24.0", default-features = false, features = ["json", "macros"] }
+similar = "3.2.1"
+skrifa = "0.50.0"
+smallvec = "1.16.5"
+specta = { version = "=2.0.0-rc.28", features = ["derive", "serde_json", "url", "uuid"] }
+strum = { version = "0.28.0", features = ["derive"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = { version = "0.1.44", features = ["log-always"] }
+unicode-bidi = "0.3.18"
+uuid = { version = "1.29.2", features = ["v4", "v7", "serde"] }
+vello_gpu = "0.4.0"
+webp = { version = "0.3.1" }
+wgpu = "30.0.1"
+# <<< upstream
+
+[patch.crates-io]
+# Upstream's: the published 0.27.0 with image-rs/imageproc#824:
+# connected_components panicked when every pixel started a component of its
+# own, as a layout detection's 1×1 glyph mask does.
+imageproc = { git = "https://github.com/mayocream/imageproc", rev = "8c64b41c0c715449b250d6c4e06516fe8310a7fa" }
+
+[profile.release]
+debug = "line-tables-only"

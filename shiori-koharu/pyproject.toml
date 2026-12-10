@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "shiori-koharu"
+version = "0.1.0"
+description = "Python integration of the commit-pinned Koharu pipeline"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-only" }
+
+[tool.maturin]
+module-name = "shiori_koharu"
+include = [
+    { path = "vendor/LICENSE-MIT", format = ["sdist", "wheel"] },
+    { path = "vendor/LICENSE-APACHE", format = ["sdist", "wheel"] },
+    { path = "UPSTREAM.md", format = ["sdist", "wheel"] },
+]

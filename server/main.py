@@ -153,7 +153,7 @@ def transform_to_bytes(ctx):
 def parse_config(raw: str) -> Config:
     """A client config, or a readable 400 naming the offending fields."""
     try:
-        return Config.parse_raw(raw or '{}')
+        return stage_model.fitted(Config.parse_raw(raw or '{}'))
     except ValidationError as exc:
         problems = '; '.join(f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg')}"
                              for err in exc.errors()[:5])

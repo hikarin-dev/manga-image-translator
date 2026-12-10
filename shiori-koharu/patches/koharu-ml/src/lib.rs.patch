@@ -1,0 +1,20 @@
+--- a/vendor/koharu-ml/src/lib.rs
++++ b/vendor/koharu-ml/src/lib.rs
+@@ -1,15 +1,6 @@
+-mod image;
+-mod nn;
+-mod torch;
++//! [shiori] The parts of koharu-ml that work on a page's pixels; its networks
++//! run in Python.
+ 
+-pub mod baberu_ocr;
+-pub mod flux3_klein;
+-pub mod hayai_ocr;
+ pub mod koharu_layout_highres;
+ pub mod lama;
+-pub mod manga_ocr_ar;
+-pub mod qwen_image;
+ pub mod yuzumarker_font_detection;
+-
+-pub use koharu_diffusion::Canceller;
+-pub use koharu_runtime::Device;

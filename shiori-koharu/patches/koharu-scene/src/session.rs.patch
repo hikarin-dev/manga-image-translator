@@ -1,0 +1,16 @@
+--- a/vendor/koharu-scene/src/session.rs
++++ b/vendor/koharu-scene/src/session.rs
+@@ -46,6 +46,13 @@
+         let path = path.as_ref();
+         let (store, project) = Store::create(path, meta)?;
+         Ok(Self::assemble(store, path, project))
++    }
++
++    /// [shiori] A new project held in memory, holding `meta`: a server
++    /// translating a page keeps nothing of it on disk.
++    pub fn in_memory(meta: Meta) -> Result<Self> {
++        let (store, project) = Store::in_memory(meta)?;
++        Ok(Self::assemble(store, Path::new(":memory:"), project))
+     }
+ 
+     /// The project at `path`. A file from before a project held its own

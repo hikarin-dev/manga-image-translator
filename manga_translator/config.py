@@ -91,6 +91,8 @@ class Detector(str, Enum):
     paddle = "paddle"
     none = "none"
     oneocr = "oneocr"
+    koharu = "koharu"
+    koharu_lines = "koharu_lines"
 
 class Inpainter(str, Enum):
     default = "default"
@@ -311,6 +313,10 @@ class DetectorConfig(BaseModel):
     """Threshold for bbox generation"""
     unclip_ratio: float = 2.3
     """How much to extend text skeleton to form bounding box"""
+    sound_effects: bool = False
+    """Koharu's detectors only: also translate sound effects, lettered in their own style"""
+    font_styles: bool = True
+    """Koharu's detectors only: read each text's font style, and letter its translation in a face of that style"""
 
 class InpainterConfig(BaseModel):
     inpainter: Inpainter = Inpainter.lama_large

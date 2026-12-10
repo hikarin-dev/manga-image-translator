@@ -56,6 +56,7 @@ key.pem
 # files — by far the biggest thing a stray `git add -A` would sweep in. The glob also
 # covers the vendored crate if it is ever built standalone.
 shiori-renderer/**/target/
+shiori-koharu/**/target/
 *.rs.bk
 
 # Compiled extension modules and wheels (maturin output). Note *.py[cod] already covers

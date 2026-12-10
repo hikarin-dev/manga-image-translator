@@ -1,0 +1,99 @@
+--- a/vendor/koharu-pipeline/src/stages/recognize/mod.rs
++++ b/vendor/koharu-pipeline/src/stages/recognize/mod.rs
+@@ -5,94 +5,20 @@
+ //! the task holds.
+ 
+ mod model;
++pub(crate) mod shiori;
+ 
+ use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
+ use koharu_scene::{LayerId, Rect};
+ use serde::{Deserialize, Serialize};
+-use serde_json::json;
+ 
+ pub use self::model::Recognizer;
+-use super::{Member, Task, action, key, writable};
+-use crate::{PipelineConfig, Stage};
++use super::Member;
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+ #[serde(default)]
+ #[derive(specta::Type)]
+ pub struct RecognizerConfig {
+     pub model: Recognizer,
+-}
+-
+-pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::Result<()> {
+-    let members = task.members.clone();
+-    let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+-        let mut read = Vec::new();
+-        for member in members {
+-            let _span =
+-                tracing::info_span!("read", stage = %Stage::Recognize, page = member.index + 1)
+-                    .entered();
+-            if let Some(crops) = crops(&member)? {
+-                read.push((member, crops));
+-            }
+-        }
+-        Ok(read)
+-    })
+-    .await??;
+-    if read.is_empty() {
+-        return Ok(());
+-    }
+-    let (members, crops): (Vec<Member>, Vec<Vec<(LayerId, DynamicImage)>>) =
+-        read.into_iter().unzip();
+-    let key = key(Stage::Recognize, config).expect("a recognizer is Koharu's");
+-    let model = config.recognizer.model;
+-    let (texts, language) = task
+-        .inference(&members.iter().collect::<Vec<_>>(), move |models| {
+-            let recognizer = models.get(&key, |device| model::load(model, device))?;
+-            let counts: Vec<usize> = crops.iter().map(Vec::len).collect();
+-            let (blocks, images): (Vec<LayerId>, Vec<DynamicImage>) =
+-                crops.into_iter().flatten().unzip();
+-            let _span = tracing::info_span!("ocr", crops = images.len()).entered();
+-            let texts = recognizer.inference(&images)?;
+-            anyhow::ensure!(
+-                texts.len() == images.len(),
+-                "{} texts for {} blocks",
+-                texts.len(),
+-                images.len()
+-            );
+-            let mut read = blocks.into_iter().zip(texts);
+-            let texts: Vec<Vec<(LayerId, String)>> = counts
+-                .into_iter()
+-                .map(|count| read.by_ref().take(count).collect())
+-                .collect();
+-            Ok((texts, recognizer.language()))
+-        })
+-        .await?;
+-    let name = model.to_string();
+-    for (member, texts) in members.iter().zip(texts) {
+-        let name = name.clone();
+-        member
+-            .apply(Stage::Recognize, move |session| {
+-                let project = session.project();
+-                let mut ops = Vec::new();
+-                for (block, text) in texts {
+-                    if writable(&project, block).is_none() {
+-                        continue;
+-                    }
+-                    ops.push(koharu_scene::Op::UpdateLayer {
+-                        layer: block.into(),
+-                        patch: json!({"source": {"content": text, "language": language}}),
+-                    });
+-                    ops.push(koharu_scene::Op::SetAttribute {
+-                        layer: block.into(),
+-                        namespace: "c2pa".to_owned(),
+-                        key: "ocr".to_owned(),
+-                        value: Some(action("c2pa.created", &name, None)),
+-                    });
+-                }
+-                Ok(ops)
+-            })
+-            .await?;
+-    }
+-    Ok(())
+ }
+ 
+ /// Each of the page's blocks the task works on, and the scan inside its

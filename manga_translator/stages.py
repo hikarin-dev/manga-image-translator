@@ -47,6 +47,10 @@ TEXT_MASK_RENDERERS = frozenset({'shiori', 'shiori_v2'})
 # on texts, so a translation made by them is never reused.
 IMAGE_TRANSLATORS = frozenset({'chatgpt_2stage', 'gemini_2stage'})
 
+# The Koharu path (pipeline_path): its detector's output only its own clean-up and lettering
+# read, so they come with the detector. These stages have no work on it.
+KOHARU_ABSENT = frozenset({'merge', 'mask', 'bubbles'})
+
 REVISIONS = {stage: 1 for stage in STAGES}
 
 # ── Config ownership audit (gallery path) ─────────────────────────────────────────────────
@@ -106,6 +110,8 @@ FIELDS = {
     'detector.det_gamma_correct': ('detect',),
     'detector.box_threshold': ('detect',),
     'detector.unclip_ratio': ('detect',),
+    'detector.sound_effects': ('detect',),         # Koharu path: whether the layout model's sound effects are kept
+    'detector.font_styles': ('detect',),           # Koharu path: whether each lettering's font is read
     # colorizer
     'colorizer.colorization_size': ('prepare',),
     'colorizer.denoise_sigma': ('prepare',),
@@ -136,6 +142,11 @@ RUNTIME = {
     'bubble_seg': ('bubbles',),                    # MT_BUBBLE_SEG
 }
 
+# On the Koharu path, the parameters read at another stage than above.
+KOHARU_RUNTIME = {
+    'pre_dict': ('ocr',),                          # applied to each text as OCR read it (_koharu_read)
+}
+
 # Stage → orchestration callables it executes ('module:qualname'), and extra module trees.
 _MT = 'manga_translator.manga_translator:'
 _SL = 'manga_translator.study_layers:'
@@ -145,7 +156,8 @@ CALLABLES = {
     'prepare': (_MT + 'MangaTranslator._run_colorizer', _MT + 'MangaTranslator._run_upscaling',
                 'manga_translator.utils.generic:load_image', _MT + 'MangaTranslator._translate_until_translation',
                 _MT + 'MangaTranslator.translate_gallery_stream', _MT + 'MangaTranslator._translate_gallery_run',
-                _MT + 'GalleryRun.__init__', _MT + '_run_attribute',
+                _MT + 'GalleryRun.__init__', _MT + '_run_attribute', 'manga_translator.stages:pipeline_path',
+                'manga_translator.stages:lined',
                 'manga_translator.utils.inference:ModelWrapper.load'),
     'detect': (_MT + 'MangaTranslator._run_detection', 'manga_translator.detection:dispatch'),
     'ocr': (_MT + 'MangaTranslator._run_ocr', 'manga_translator.ocr:dispatch'),
@@ -161,7 +173,8 @@ CALLABLES = {
                   'manga_translator.config:TranslatorConfig.translator_gen', 'manga_translator.config:TranslatorChain',
                   'manga_translator.config:Translator.__str__'),
     'mask': (_MT + 'MangaTranslator._run_mask_refinement', 'manga_translator.utils.bubble:is_ignore'),
-    'inpaint': (_MT + 'MangaTranslator._run_inpainting', 'manga_translator.inpainting:dispatch'),
+    'inpaint': (_MT + 'MangaTranslator._inpaint_stage', _MT + 'MangaTranslator._run_inpainting',
+                'manga_translator.inpainting:dispatch'),
     'bubbles': (),
     'render': (_MT + 'MangaTranslator._run_text_rendering', _MT + 'MangaTranslator._render_stage',
                _MT + 'MangaTranslator._revert_upscale', _MT + 'MangaTranslator._build_bubble_overlays',
@@ -195,7 +208,34 @@ NOT_OUTPUT = (
     _MT + 'MangaTranslator._emit_page_bubbles',                             # hand finished pages out
     _MT + 'MangaTranslator._detector_cleanup_job',                          # unloads idle models
     'manga_translator.stages:plain', 'manga_translator.stages:translator_keys',   # read the config
+    'manga_translator.utils.generic:Context',                               # a page's attribute bag
+    'manga_translator.utils.executors',                                     # where work runs: pools, lanes, trims
 )
+# The Koharu path's own code and models per stage, beside what the stage's tables above list, kept
+# apart so the other path's builds don't change with them. The detector's class is a component
+# like any other; these are what comes with it. Each of these stages also hashes koharu_page and
+# the native module that is upstream's code (shiori_koharu, which pins the fonts it letters in).
+KOHARU_CALLABLES = {
+    'detect': (_MT + 'MangaTranslator._koharu_read',),
+    'ocr': (_MT + 'MangaTranslator._koharu_read', _MT + 'load_dictionary', _MT + 'apply_dictionary',
+            'manga_translator.ocr:get_ocr'),
+    'inpaint': (_MT + 'MangaTranslator._koharu_clean',),
+    'render': (_MT + 'MangaTranslator._koharu_letter',),
+}
+KOHARU_MODULES = {
+    'detect': ('manga_translator.detection.koharu_fonts',),
+    'inpaint': ('manga_translator.inpainting.koharu_lama',),
+    'render': ('manga_translator.rendering.koharu_files',),
+}
+KOHARU_MODELS = {
+    'detect': {'detector:koharu_fonts': 'manga_translator.detection.koharu_fonts.KoharuFonts'},
+    'inpaint': {'inpainter:koharu_lama': 'manga_translator.inpainting.koharu_lama.KoharuLama'},
+}
+KOHARU_PACKAGES = ('shiori-koharu', 'safetensors')
+# With the default detector's lines (lined): what joins them to the layout's texts, and the line
+# and region types they are held and joined in.
+KOHARU_LINES_MODULES = ('manga_translator.koharu_lines', 'manga_translator.utils.generic',
+                        'manga_translator.utils.textblock')
 RENDERER_MODULES = {
     'default': ('manga_translator.rendering.text_render',),
     'manga2eng': ('manga_translator.rendering.text_render_eng', 'manga_translator.rendering.text_render_pillow_eng'),
@@ -312,8 +352,9 @@ def runtime_values(params=None):
     }
 
 
-def runtime_slice(stage, runtime):
-    return {name: runtime.get(name) for name, owners in RUNTIME.items() if stage in owners}
+def runtime_slice(stage, runtime, config=None):
+    owners = {**RUNTIME, **KOHARU_RUNTIME} if config is not None and pipeline_path(config) == 'koharu' else RUNTIME
+    return {name: runtime.get(name) for name, stages in owners.items() if stage in stages}
 
 
 def translator_keys(config):
@@ -324,8 +365,40 @@ def translator_keys(config):
     return [plain(translator.translator)]
 
 
+# The detectors of the Koharu path: the layout model alone, and with the default detector's lines.
+KOHARU_DETECTORS = ('koharu', 'koharu_lines')
+
+
+def pipeline_path(config):
+    """'koharu' when the detector is Koharu's layout model, whose clean-up and lettering come with
+    it (koharu_page); 'default' otherwise."""
+    return 'koharu' if plain(config.detector.detector) in KOHARU_DETECTORS else 'default'
+
+
+def lined(config):
+    """Whether the Koharu path reads its texts by the default detector's lines (koharu_lines)."""
+    return plain(config.detector.detector) == 'koharu_lines'
+
+
+def reads_blocks(ocr_key):
+    """Whether an OCR model reads a whole text from one crop, as the Koharu path gives them; the
+    others read single lines, which only the other detectors find."""
+    return hasattr(component_class('ocr', ocr_key), '_texts')
+
+
+def fitted(config):
+    """The config with a choice that can't run with the others replaced (the clients are told the
+    same rules, see server/capabilities.py): on the Koharu path, an OCR model that reads single
+    lines gives way to Hayai."""
+    if pipeline_path(config) == 'koharu' and not reads_blocks(plain(config.ocr.ocr)):
+        config.ocr.ocr = type(config.ocr.ocr)('hayai')
+    return config
+
+
 def implementation(stage, config):
     """The implementation id a stage runs for this config (display + registry key)."""
+    if stage in ('inpaint', 'render') and pipeline_path(config) == 'koharu':
+        return 'koharu'
     if stage == 'prepare':
         parts = []
         if plain(config.colorizer.colorizer) != 'none':
@@ -347,7 +420,7 @@ def implementation(stage, config):
 
 
 def renderer_uses_bubbles(config):
-    return plain(config.render.renderer) in BUBBLE_RENDERERS
+    return pipeline_path(config) != 'koharu' and plain(config.render.renderer) in BUBBLE_RENDERERS
 
 
 # ── Builds ─────────────────────────────────────────────────────────────────────────────────
@@ -383,11 +456,16 @@ def components(stage, config):
             found.append(('upscaler', plain(config.upscale.upscaler)))
         return found
     if stage == 'detect':
-        return [('detector', plain(config.detector.detector))]
+        found = [('detector', plain(config.detector.detector))]
+        if lined(config):
+            found.append(('detector', 'default'))
+        return found
     if stage == 'ocr':
         return [('ocr', plain(config.ocr.ocr))]
     if stage == 'translate':
         return [('translator', key) for key in translator_keys(config)]
+    if stage in ('inpaint', 'render') and pipeline_path(config) == 'koharu':
+        return []           # the detector's own (KOHARU_*): the inpainter and renderer settings are not read
     if stage == 'inpaint':
         return [('inpainter', plain(config.inpainter.inpainter))]
     if stage == 'render':
@@ -490,14 +568,14 @@ def model_identity(cls):
                   for key, entry in mapping.items()})
 
 
-def _native_binary():
+def _native_binary(name='shiori_renderer'):
     try:
-        import shiori_renderer
+        package = importlib.import_module(name)
     except Exception:
         return None
-    module = getattr(shiori_renderer, 'shiori_renderer', shiori_renderer)
+    module = getattr(package, name, package)
     path = getattr(module, '__file__', None)
-    return {'file': _file_value(path), 'upstream': getattr(shiori_renderer, 'UPSTREAM_REVISION', None)}
+    return {'file': _file_value(path), 'upstream': getattr(package, 'UPSTREAM_REVISION', None)}
 
 
 def _fonts():
@@ -532,6 +610,14 @@ def build_spec(stage, config):
                 spec['packages'].extend(OFFLINE_TRANSLATE_PACKAGES)
     if stage == 'bubbles':
         spec['files']['bubble_model'] = 'bubble_seg'
+    if pipeline_path(config) == 'koharu' and stage in KOHARU_CALLABLES:
+        spec['callables'].extend(KOHARU_CALLABLES[stage])
+        spec['modules'].extend(('manga_translator.koharu_page',) + KOHARU_MODULES.get(stage, ()))
+        if lined(config) and stage in ('detect', 'ocr'):
+            spec['modules'].extend(KOHARU_LINES_MODULES)
+        spec['models'].update(KOHARU_MODELS.get(stage, {}))
+        spec['packages'].extend(KOHARU_PACKAGES)
+        spec['files']['koharu'] = 'shiori_koharu'
     return spec
 
 
@@ -553,8 +639,8 @@ def compute_build(spec):
         parts['models'][key] = model_identity(cls) if cls is not None else None
     parts['env'] = _env_identity(spec['env'])
     for key, what in spec['files'].items():
-        if what == 'shiori_renderer':
-            parts['files'][key] = _native_binary()
+        if what in ('shiori_renderer', 'shiori_koharu'):
+            parts['files'][key] = _native_binary(what)
         elif what == 'fonts':
             parts['files'][key] = _fonts()
         elif what == 'bubble_seg':
@@ -583,12 +669,14 @@ def build(stage, config):
 
 
 def applies(stage, config):
+    if pipeline_path(config) == 'koharu':
+        return stage not in KOHARU_ABSENT
     return stage != 'bubbles' or renderer_uses_bubbles(config)
 
 
 def stage_builds(config, runtime):
     """Build token per applicable stage: 12 hex of the build plus the worker parameters it reads."""
-    return {stage: digest({'build': build(stage, config), 'runtime': runtime_slice(stage, runtime)})[:12]
+    return {stage: digest({'build': build(stage, config), 'runtime': runtime_slice(stage, runtime, config)})[:12]
             for stage in STAGES if applies(stage, config)}
 
 
@@ -645,3 +733,15 @@ def warm():
                 build(stage, config)
             except Exception:
                 pass
+    # The Koharu path's own builds: every stage, and OCR for each model, for each of its detectors.
+    for detector in KOHARU_DETECTORS:
+        for member in (None, *Ocr):
+            config = Config()
+            config.detector.detector = Detector(detector)
+            if member is not None:
+                config.ocr.ocr = member
+            for stage in STAGES if member is None else ('ocr',):
+                try:
+                    build(stage, config)
+                except Exception:
+                    pass

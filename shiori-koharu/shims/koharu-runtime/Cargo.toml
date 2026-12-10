@@ -1,0 +1,10 @@
+[package]
+name = "koharu-runtime"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Stands in for Koharu's koharu-runtime: a pinned Hugging Face repository whose files the server fetches"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }

@@ -12,6 +12,23 @@ result and accepts it back with a later request. The record is compact JSON:
     bubbles  balloon masks as bit-packed crops: {box: [x, y, w, h], bits}
     end      only for a page that stopped early: the stage that found no text
 
+A page read by the Koharu detector (stages.pipeline_path) has another record, since that path
+has blocks in place of lines and regions, and no masks of its own:
+
+    found    what the layout network found, in its order: {label, score, bbox, box, bits}, the
+             mask a bit-packed crop over `box` as a balloon mask is
+    styles   each lettering's font reading, {kernel: probability} or null, in the layout's
+             order; left out when no font was read
+    regions  the page's blocks in reading order: {text} (OCR's, after the pre-dictionary; blank
+             for a block nothing was read in), `sfx: true` for a sound effect, plus `tr` and
+             `keep: false` as above
+    end      as above
+
+With that detector reading by the default detector's lines (stages.lined), the record also holds
+`lines` and `read` as above, for the lines kept for OCR, `found` includes the texts made of lines
+the layout network had none for, and a region read from lines names them in reading order in
+`lines` (its `text` is theirs joined, after the pre-dictionary).
+
 Masks travel as lossless WebP blobs (PNG past WebP's size limit): `raw` (the detector's text
 mask) and `text` (the refined mask inpainting erases). Values restore with the exact types the pipeline produces, so a
 restored stage feeds later stages exactly what running it would have.
@@ -280,6 +297,54 @@ def survivors(record):
 
 def region_points(regions_):
     return [np.asarray(r.lines, dtype=np.int32).tolist() for r in regions_]
+
+
+# ── Blocks (the Koharu path) ─────────────────────────────────────────────────────────────────
+def _bits(pixels, width, height):
+    return base64.b64encode(zlib.compress(np.packbits(np.frombuffer(pixels, np.uint8) > 0).tobytes(), 6)).decode('ascii')
+
+
+def encode_found(detections):
+    """The layout network's detections (koharu_layout_model.postprocess), each mask bit-packed."""
+    items = []
+    for detection in detections:
+        mask = detection['mask']
+        width, height = mask['width'], mask['height']
+        item = {'label': detection['label'], 'score': _score(detection['score']),
+                'bbox': [_score(value) for value in detection['bbox']],
+                'box': [mask['x'], mask['y'], width, height]}
+        if width and height:
+            item['bits'] = _bits(mask['pixels'], width, height)
+        items.append(item)
+    return items
+
+
+def decode_found(items):
+    """The detections as the network gave them: floats that read back as the same float32."""
+    detections = []
+    for item in items:
+        x, y, width, height = item['box']
+        pixels = b''
+        if width and height:
+            bits = np.unpackbits(np.frombuffer(zlib.decompress(base64.b64decode(item['bits'])), np.uint8))
+            pixels = (bits[:width * height] * np.uint8(255)).tobytes()
+        detections.append({'label': item['label'], 'score': float(item['score']),
+                           'bbox': [float(value) for value in item['bbox']],
+                           'mask': {'x': x, 'y': y, 'width': width, 'height': height, 'pixels': pixels}})
+    return detections
+
+
+def encode_styles(kernels):
+    """Each lettering's font reading; None when no lettering has one."""
+    if not any(kernels):
+        return None
+    return [None if reading is None else {kernel: _score(value) for kernel, value in reading.items()}
+            for reading in kernels]
+
+
+def encode_blocks(texts):
+    return [{'text': text.text, **({'sfx': True} if text.sfx else {}),
+             **({'lines': list(text._line_ids)} if text._line_ids else {})} for text in texts]
 
 
 # ── Context ──────────────────────────────────────────────────────────────────────────────────

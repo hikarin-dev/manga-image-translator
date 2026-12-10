@@ -35,6 +35,10 @@ config (`bubbles` for renderers that do not read balloons). A client compares, s
 order, the build and the values of that stage's `fields` with what produced its saved data; the
 first difference is where a run starts.
 
+With a Koharu detector (`detector.detector: "koharu"` or `"koharu_lines"`) its own clean-up and
+lettering come with it: `merge`, `mask` and `bubbles` have no entry, the inpainter and renderer settings are not read,
+and the pre-dictionary belongs to `ocr`, which applies it to each text as it is read.
+
 ## Record
 
 ```json
@@ -55,6 +59,44 @@ first difference is where a run starts.
   `panel` (panel-aware sorting), `keep: false` (filtered out after translation).
 - Values restore with the exact types the pipeline produces (`test/test_page_data.py` round-trips
   real pages from three OCR models).
+
+### A page of whole texts (the Koharu detector)
+
+```json
+{ "found":   [ { "label": "bubble", "score": 0.97, "bbox": [x0, y0, x1, y1],
+                 "box": [700, 90, 240, 380], "bits": "…" } ],
+  "styles":  [ { "mincho": 0.71, "gothic": 0.18 }, null ],
+  "regions": [ { "text": "…", "tr": "Good morning!" }, { "text": "…", "sfx": true } ] }
+```
+
+- `found`: what the layout network found, in its order; `box` and `bits` are the detection's
+  mask as a bit-packed crop. The page's layout (texts, balloons, panels, reading order, each
+  lettering's measured size, colour and stroke) is computed again from these on a restore: no
+  network runs, and nothing derived is stored.
+- `styles`: the font network's reading per lettering, in the layout's order; `null` where
+  nothing was read, and absent when no font was read (font styles off).
+- `regions`: one per text block in reading order, blank ones included (never translated), so a
+  restore maps them by position. `sfx: true` for a sound effect; `tr` and `keep: false` as above.
+  These positions are the region ids of study bubbles.
+- No blobs follow this record. `end` as above (`detect` or `ocr`).
+
+With `koharu_lines` the default detector runs beside the layout network for its lines, and the
+record adds them:
+
+```json
+{ "found":   [ …, { "label": "text", "score": 0.01, "bbox": [x0, y0, x1, y1], "box": […], "bits": "…" } ],
+  "lines":   [ { "pts": [[x,y],[x,y],[x,y],[x,y]], "score": 0.93, "text": "…", "prob": 0.99,
+                 "fg": [0,0,0], "bg": [255,255,255], "dir": "v" } ],
+  "read":    [0, 2, 1],
+  "regions": [ { "text": "…", "lines": [2, 0], "tr": "Good morning!" }, { "text": "…" } ] }
+```
+
+- `lines` and `read` as in the first record: the lines kept for OCR (a line inside a sound effect
+  is not kept when sound effects are off) and the ones it read.
+- A region read from lines names them in reading order in `lines`; its `text` is theirs joined,
+  after the pre-dictionary. A region with no line in it was read whole and has no `lines`.
+- `found` also holds a text for each group of lines the layout network had none for (score
+  0.01), so a restore lays the page out with them as the run did.
 
 ## Container
 

@@ -1,0 +1,10 @@
+[package]
+name = "koharu-config"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Stands in for Koharu's koharu-config: the trait its crates' settings sections implement"
+publish = false
+
+[dependencies]
+serde = { workspace = true }

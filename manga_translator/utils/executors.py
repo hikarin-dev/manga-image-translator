@@ -91,6 +91,14 @@ def run_gpu(fn, *args, lane: int = 0, **kwargs):
     return submit_gpu(_call(fn, args, kwargs), lane)
 
 
+def call_gpu(fn, *args, lane: int = 0, **kwargs):
+    """Run a blocking function on a GPU lane and wait for it, from a CPU pool thread: for
+    native code there that calls back for a model's forward pass. Never from an event loop,
+    which it would block."""
+    coro = _in_context(contextvars.copy_context(), _call(fn, args, kwargs))
+    return asyncio.run_coroutine_threadsafe(coro, _ensure_gpu_loop(lane)).result()
+
+
 def _ensure_cpu_pool() -> ThreadPoolExecutor:
     global _cpu_pool
     if _cpu_pool is not None:

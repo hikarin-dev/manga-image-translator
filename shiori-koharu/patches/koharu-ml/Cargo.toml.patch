@@ -1,0 +1,50 @@
+--- a/vendor/koharu-ml/Cargo.toml
++++ b/vendor/koharu-ml/Cargo.toml
+@@ -13,47 +13,9 @@
+ 
+ [dependencies]
+ anyhow = { workspace = true }
+-fast_image_resize = { workspace = true }
+-fs-err = { workspace = true }
+-icu_properties = { workspace = true }
+ image = { workspace = true }
+ imageproc = { workspace = true }
+-koharu-diffusion = { workspace = true }
+ koharu-leptonica = { workspace = true }
+-koharu-runtime = { workspace = true }
+-koharu-torch = { workspace = true }
+ kurbo = { workspace = true }
+-memmap2 = { workspace = true }
+ rayon = { workspace = true }
+-safetensors = { workspace = true }
+ serde = { workspace = true }
+-serde_json = { workspace = true }
+-tokenizers = { workspace = true }
+-
+-[dev-dependencies]
+-ab_glyph = { workspace = true }
+-clap = { workspace = true }
+-criterion = { workspace = true }
+-tempfile = { workspace = true }
+-tokio = { workspace = true }
+-tracing-subscriber = { workspace = true }
+-
+-[[bench]]
+-name = "lama"
+-harness = false
+-
+-[[bench]]
+-name = "manga_ocr_ar"
+-harness = false
+-
+-[[bench]]
+-name = "baberu_ocr"
+-harness = false
+-
+-[[bench]]
+-name = "hayai_ocr"
+-harness = false
+-
+-[[bench]]
+-name = "koharu_layout_highres"
+-harness = false

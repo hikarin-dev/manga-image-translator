@@ -1,0 +1,192 @@
+--- a/vendor/koharu-pipeline/src/stages/mod.rs
++++ b/vendor/koharu-pipeline/src/stages/mod.rs
+@@ -9,15 +9,8 @@
+ pub(crate) mod recognize;
+ pub(crate) mod translate;
+ 
+-use std::{
+-    sync::{
+-        Arc,
+-        atomic::{AtomicBool, Ordering},
+-    },
+-    time::Instant,
+-};
++use std::sync::{Arc, atomic::AtomicBool};
+ 
+-use anyhow::anyhow;
+ use image::{DynamicImage, GrayImage, Luma};
+ use koharu_renderer::Renderer;
+ use koharu_scene::{Block, Content, Edit, LayerId, Op, PageId, Project, Rect, Session};
+@@ -25,17 +18,10 @@
+ use parking_lot::Mutex;
+ use petgraph::stable_graph::NodeIndex;
+ use serde_json::{Value, json};
+-use strum::VariantArray;
+-use tokio::sync::{OwnedMutexGuard, oneshot};
+ use tokio_util::sync::CancellationToken;
+ use tracing::info_span;
+ 
+-use crate::{
+-    Event, PipelineConfig, RunId, Stage,
+-    event::Events,
+-    gpu::{Gpu, Key, Models, Turn},
+-    scheduler::Priority,
+-};
++use crate::{RunId, Stage};
+ 
+ /// A page of a run that a task works on.
+ #[derive(Clone)]
+@@ -135,16 +121,6 @@
+     }
+ }
+ 
+-/// A stage on one or more pages at once, recognition's on several, and what
+-/// it reaches: the GPU at its place in line, and the events.
+-pub(crate) struct Task {
+-    pub(crate) stage: Stage,
+-    pub(crate) members: Vec<Member>,
+-    pub(crate) priority: Priority,
+-    pub(crate) gpu: Gpu,
+-    pub(crate) events: Events,
+-}
+-
+ /// A stage's failure on one page alone, which its run goes past.
+ #[derive(Debug, thiserror::Error)]
+ #[error(transparent)]
+@@ -154,136 +130,6 @@
+ #[derive(Debug, thiserror::Error)]
+ #[error("the run stopped")]
+ pub(crate) struct Stopped;
+-
+-impl Task {
+-    /// `work` on the GPU thread at the task's place in line, with `members`
+-    /// started then, on their first turn. A stopped run's work is dropped
+-    /// unrun, and a panicking model fails its run rather than the thread every
+-    /// model is on.
+-    pub(crate) async fn inference<T: Send + 'static>(
+-        &self,
+-        members: &[&Member],
+-        work: impl FnOnce(&mut Models) -> anyhow::Result<T> + Send + 'static,
+-    ) -> anyhow::Result<T> {
+-        let stage = self.stage;
+-        let cancels: Vec<CancellationToken> = members.iter().map(|m| m.cancel.clone()).collect();
+-        let started = self.started_events(members);
+-        let pages: Vec<usize> = members.iter().map(|member| member.index + 1).collect();
+-        let events = self.events.clone();
+-        let queued = Instant::now();
+-        let (sender, receiver) = oneshot::channel();
+-        self.gpu.run(Turn::Stage(self.priority), move |models| {
+-            if cancels.iter().all(CancellationToken::is_cancelled) {
+-                return;
+-            }
+-            let _span =
+-                info_span!("inference", %stage, ?pages, waited = ?queued.elapsed()).entered();
+-            for event in started {
+-                events.send(event);
+-            }
+-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(models)))
+-                .unwrap_or_else(|panic| {
+-                    let message = panic
+-                        .downcast_ref::<&str>()
+-                        .map(|message| (*message).to_owned())
+-                        .or_else(|| panic.downcast_ref::<String>().cloned())
+-                        .unwrap_or_default();
+-                    Err(anyhow!("the model panicked: {message}"))
+-                });
+-            let _ = sender.send(result);
+-        });
+-        receiver.await.map_err(|_| Stopped)?
+-    }
+-
+-    /// Tells the app `members` started, for a stage that doesn't wait for the
+-    /// GPU.
+-    pub(crate) fn started(&self, members: &[&Member]) {
+-        for event in self.started_events(members) {
+-            self.events.send(event);
+-        }
+-    }
+-
+-    /// The Started events of `members` not yet started, which are then.
+-    fn started_events(&self, members: &[&Member]) -> Vec<Event> {
+-        members
+-            .iter()
+-            .filter(|member| !member.started.swap(true, Ordering::Relaxed))
+-            .map(|member| Event::Started {
+-                run: member.run,
+-                page: member.page,
+-                stage: self.stage,
+-            })
+-            .collect()
+-    }
+-}
+-
+-/// What a stage needs besides its pages: the run's settings, its painted
+-/// area, and for a translation, its project's conversation.
+-pub(crate) struct Inputs {
+-    pub(crate) config: Arc<PipelineConfig>,
+-    pub(crate) area: Option<Arc<inpaint::AreaWork>>,
+-    pub(crate) conversation: Option<OwnedMutexGuard<translate::Conversation>>,
+-}
+-
+-/// Runs `task`'s stage; a stopped run's end isn't a failure.
+-pub(crate) async fn run(task: Task, inputs: Inputs) -> anyhow::Result<()> {
+-    let config = &inputs.config;
+-    let result = match task.stage {
+-        Stage::Detect => detect::detect(&task, config).await,
+-        Stage::Recognize => recognize::recognize(&task, config).await,
+-        Stage::Inpaint => inpaint::inpaint(&task, config, inputs.area).await,
+-        Stage::Translate => {
+-            let conversation = inputs
+-                .conversation
+-                .expect("a translation holds its conversation");
+-            translate::translate(&task, config, conversation).await
+-        }
+-    };
+-    match result {
+-        Err(error) if error.is::<Stopped>() => Ok(()),
+-        result => result,
+-    }
+-}
+-
+-/// The model of Koharu's that `config` has `stage` load; `None` for a hosted
+-/// translation, which loads none and doesn't wait for the GPU.
+-pub(crate) fn key(stage: Stage, config: &PipelineConfig) -> Option<Key> {
+-    let name = match stage {
+-        Stage::Detect => {
+-            let detector = &config.detector;
+-            // With the font model, it's another load.
+-            match detector.style {
+-                true => format!("{} reading styles", detector.model),
+-                false => detector.model.to_string(),
+-            }
+-        }
+-        Stage::Recognize => config.recognizer.model.to_string(),
+-        Stage::Inpaint => config.inpainter.model.to_string(),
+-        Stage::Translate => {
+-            let translator = &config.translator;
+-            // A `vendor/model` reference: koharu-llm runs only its own
+-            // vendor's models in this process.
+-            let (vendor, _) = translator.model.split_once('/')?;
+-            if vendor != koharu_llm::KOHARU {
+-                return None;
+-            }
+-            // With its projector, it's another load.
+-            match translator.vision {
+-                true => format!("{} reading images", translator.model),
+-                false => translator.model.clone(),
+-            }
+-        }
+-    };
+-    Some(Key { stage, name })
+-}
+-
+-/// Every model of Koharu's that `config` chooses, which a switch of settings
+-/// keeps.
+-pub(crate) fn chosen(config: &PipelineConfig) -> impl Iterator<Item = Key> + '_ {
+-    Stage::VARIANTS
+-        .iter()
+-        .filter_map(|&stage| key(stage, config))
+-}
+ 
+ /// A model's record of what it did, in C2PA's vocabulary.
+ pub(crate) fn action(action: &str, model: &str, parameters: Option<Value>) -> Value {

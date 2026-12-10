@@ -50,6 +50,7 @@ from .rendering import dispatch as dispatch_rendering, dispatch_eng_render, disp
 from .rendering.shiori_render import dispatch_shiori_render, dispatch_shiori_render_v2
 from .rendering.bubble_seg import detect_bubbles
 from . import stages as stage_model
+from . import koharu_page
 from .page_reuse import PageRun
 from .utils.executors import run_cpu, run_proc, submit_gpu, prewarm_proc_pool, trim_memory
 # The idle unload's release (MangaTranslator._release_memory) uses trim_memory's steps, imported here
@@ -136,6 +137,7 @@ class GalleryRun:
         self.stage_times: dict = {}
         self.page_translations = [dict(zip(src, tr)) for src, tr in context or []]
         self.original_texts = [dict(enumerate(src)) for src, _ in context or []]
+        self.book = None                       # the run's pages on the Koharu path (koharu_page), made with the first
 
 
 def _run_attribute(field: str):
@@ -1563,6 +1565,8 @@ class MangaTranslator:
     async def _run_text_rendering(self, config: Config, ctx: Context):
         current_time = time.time()
         self._model_usage_timestamps[("rendering", config.render.renderer)] = current_time
+        if ctx.koharu_page is not None:
+            return await self._koharu_letter(config, ctx)
         # Sample each region's clean (inpainted) bubble background so get_font_colors can
         # snap a spurious low-contrast outline to it. Read by every get_font_colors-based
         # renderer that consumes this pipeline's OCR colors.
@@ -2405,8 +2409,19 @@ class MangaTranslator:
                 logger.error(f'Gallery translation batch (pages {batch[0][0] + 1}-{batch[-1][0] + 1}) failed: {e}')
                 await post_q.put([(idx, None) for idx, _ in batch if idx not in released])
 
+        # The Koharu path's clean-ups in flight together: each holds a CPU pool thread while its
+        # windows wait their turn on LaMa's lane.
+        cleaning = asyncio.Semaphore(3)
+
         async def _prefetch_mask(ctx):
             try:
+                if ctx is not None and ctx.koharu_page is not None:
+                    # No mask to refine: the page's clean-up itself starts here, so pages clean
+                    # while earlier ones wait for the inpaint stage to hand them on.
+                    if not self._gallery_cancel and ctx.text_regions:
+                        async with cleaning:
+                            await self._koharu_clean(config, ctx)
+                    return
                 if ctx is not None and not self._gallery_cancel and ctx.text_regions:
                     run = getattr(ctx, 'page_run', None)
                     if run is not None and ctx.mask is None:
@@ -2535,7 +2550,7 @@ class MangaTranslator:
                     if ctx is not None:
                         for attr in ('input', 'img_colorized', 'upscaled', 'img_rgb', 'img_alpha',
                                      'mask_raw', 'mask', 'img_inpainted', 'gimp_mask', 'img_rendered',
-                                     'result', 'textlines', 'text_regions', 'page_run'):
+                                     'result', 'textlines', 'text_regions', 'page_run', 'koharu_page'):
                             setattr(ctx, attr, None)
                     inflight.release()
 
@@ -2830,7 +2845,8 @@ class MangaTranslator:
                 await prepare_upscaling(config.upscale.upscaler)
             await prepare_detection(config.detector.detector)
             await prepare_ocr(config.ocr.ocr, self.device)
-            await prepare_inpainting(config.inpainter.inpainter, self.device)
+            if stage_model.pipeline_path(config) != 'koharu':
+                await prepare_inpainting(config.inpainter.inpainter, self.device)
             await prepare_translation(config.translator.translator_gen)
             if config.colorizer.colorizer != Colorizer.none:
                 await prepare_colorization(config.colorizer.colorizer)
@@ -2869,6 +2885,9 @@ class MangaTranslator:
         ctx.img_rgb, ctx.img_alpha = await run_cpu(load_image, ctx.upscaled)
         if run is not None:
             run.ran('prepare')
+
+        if stage_model.pipeline_path(config) == 'koharu':
+            return await self._koharu_read(config, ctx)
 
         # -- Detection
         await self._report_progress('detection')
@@ -2980,6 +2999,69 @@ class MangaTranslator:
             ctx.image_context = self._current_image_context.copy()
 
         return ctx
+
+    async def _koharu_read(self, config: Config, ctx: Context) -> Context:
+        """Detection and OCR of a page on the Koharu path (koharu_page), in place of detection, OCR
+        and textline merge: the page's texts become ctx.text_regions, as translation takes them."""
+        run = ctx.page_run
+        now = time.time()
+        for used in koharu_page.models(config):
+            self._model_usage_timestamps[used] = now
+        # A gallery run's pages share its book; a page translated by itself has one of its own.
+        gallery = _GALLERY_RUN.get()
+        if gallery is None:
+            book = koharu_page.new_book()
+        else:
+            book = gallery.book = gallery.book or koharu_page.new_book()
+        pre_dict = load_dictionary(self.pre_dict)
+        await self._report_progress('detection')
+        texts = None
+        try:
+            ctx.koharu_page, texts = await koharu_page.read(
+                book, ctx.img_rgb, config, run, self.device, lambda text: apply_dictionary(text, pre_dict),
+                self._accum_time)
+        except Exception:
+            logger.error(f"Error during detection:\n{traceback.format_exc()}")
+            if not self.ignore_errors:
+                raise
+        ctx.textlines, ctx.mask_raw, ctx.mask = [], None, None
+        ctx.text_regions = [text for text in texts or [] if text.text.strip()]
+        if not ctx.text_regions:
+            if run is not None:
+                run.ended('ocr' if texts else 'detect')
+            await self._report_progress('skip-no-text' if texts else 'skip-no-regions', True)
+            ctx.result = ctx.upscaled
+            return await self._revert_upscale(config, ctx)
+        if run is not None:
+            # Every text, a blank one too: the saved data holds one entry a block.
+            kept = run.restore_translation(texts, config)
+            if kept is not None:
+                ctx.text_regions = kept
+                ctx._tl_reused = True
+        return ctx
+
+    async def _koharu_clean(self, config: Config, ctx: Context):
+        """Inpainting on the Koharu path: the clean-up of the texts translation kept, written to
+        the page, which holds it for the render."""
+        self._model_usage_timestamps[('inpainting', koharu_page.LAMA_KEY)] = time.time()
+        t0 = time.perf_counter()
+        ctx._koharu_cleaned = await koharu_page.clean(ctx.koharu_page, ctx.text_regions, self.device)
+        self._accum_time('inpainting', time.perf_counter() - t0)
+
+    async def _koharu_letter(self, config: Config, ctx: Context):
+        """Rendering on the Koharu path: the kept translations placed and the page drawn. With a
+        study payload asked for, ctx.img_inpainted becomes the page without its lettering, which
+        the payload shows under each text."""
+        run = getattr(ctx, 'page_run', None)
+        if run is not None:
+            run.ran('render')
+        t0 = time.perf_counter()
+        study = str(getattr(config, 'study_mode_generation', 'disabled') or 'disabled') != 'disabled'
+        ctx.img_inpainted = ctx.img_rgb        # what a failed render leaves the page as
+        output, bare = await koharu_page.letter(ctx.koharu_page, ctx.text_regions, config, study)
+        ctx.img_inpainted = bare if bare is not None else output
+        self._accum_time('rendering', time.perf_counter() - t0)
+        return output
 
     async def _batch_translate_contexts(self, contexts_with_configs: List[tuple], batch_size: int,
                                         page_done=None) -> List[tuple]:
@@ -3771,6 +3853,18 @@ class MangaTranslator:
             ctx.result = ctx.upscaled
             ctx._skip_render = True
             return await self._revert_upscale(config, ctx)
+
+        if ctx.koharu_page is not None:
+            await self._report_progress('inpainting')
+            if ctx._koharu_cleaned is None:    # not started by the gallery's prefetch, or it failed
+                try:
+                    await self._koharu_clean(config, ctx)
+                except Exception:
+                    logger.error(f"Error during inpainting:\n{traceback.format_exc()}")
+                    if not self.ignore_errors:
+                        raise
+            ctx.gimp_mask = None
+            return ctx
 
         # -- Mask refinement
         if ctx.mask is None:

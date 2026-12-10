@@ -1,0 +1,279 @@
+--- a/vendor/koharu-pipeline/src/stages/translate/mod.rs
++++ b/vendor/koharu-pipeline/src/stages/translate/mod.rs
+@@ -7,33 +7,23 @@
+ //! as a copyright line or a "!?", is in the target's script already, so it
+ //! keeps its own lettering.
+ 
+-mod conversation;
+-mod model;
+ mod placement;
+-mod turn;
++pub(crate) mod shiori;
+ 
+ use std::collections::HashMap;
+ 
+ use anyhow::{Context as _, Result, ensure};
+-use base64::Engine as _;
+ use icu_experimental::displaynames::{
+     DisplayNamesOptions, DisplayNamesPreferences,
+     multi::{LanguageDisplayNames, LocaleDisplayNamesFormatter},
+ };
+ use icu_locale::LocaleExpander;
+ use icu_locale_core::{LanguageIdentifier, Locale, langid, subtags::language};
+-use indoc::formatdoc;
+-use koharu_llm::rig::{completion::Reasoning, driver::DynModel};
+ use koharu_scene::{Block, LayerId, Op, PageId, Project};
+ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+ use serde_json::{Value, json};
+-use tokio::sync::OwnedMutexGuard;
+-use tracing::{Instrument as _, info_span};
+-
+-pub(crate) use self::conversation::{Conversation, Conversations};
+-use self::{conversation::Exchange, turn::Turn};
+-use super::{Member, Stopped, Task, action, key, writable};
+-use crate::{PipelineConfig, Stage};
++
++use super::{action, writable};
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ #[serde(default)]
+@@ -53,13 +43,6 @@
+     /// texts, as an image goes with a chat message to OpenAI's and Gemini's
+     /// models; a model that reads no images goes without it.
+     pub vision: bool,
+-    /// How much the model reasons before it answers: off, or one of rig's
+-    /// portable levels after OpenAI's `reasoning_effort`, written as one word;
+-    /// the model's own default when unset. rig refuses off for a model that
+-    /// can't stop reasoning.
+-    #[serde(with = "koharu_llm::reasoning")]
+-    #[specta(type = Option<String>)]
+-    pub reasoning: Option<Reasoning>,
+ }
+ 
+ impl Default for TranslatorConfig {
+@@ -72,169 +55,14 @@
+             target: langid!("en"),
+             instructions: String::new(),
+             vision: false,
+-            reasoning: None,
+         }
+     }
+-}
+-
+-/// The system prompt: Index-Translate's structured-data template in English,
+-/// as bilibili/Index-Translate's `docs/prompts.md` gives it
+-/// (93ac63774d1c6939aec05e6f0f191bf90f225365, Apache-2.0), for the JSON the
+-/// answer is parsed by; then the user's instructions as they wrote them,
+-/// whatever their form.
+-fn system(config: &TranslatorConfig) -> Result<String> {
+-    let template = formatdoc! {"
+-        Translate the manga text in each message into {target}. Each message is a page's texts as a JSON object, numbered in reading order: translate only the values, and never alter the structure or the keys. Output only the translated JSON, without any explanation.",
+-        target = name(&config.target)?,
+-    };
+-    Ok(match config.instructions.trim() {
+-        "" => template,
+-        instructions => formatdoc! {"
+-            {template}
+-
+-            {instructions}",
+-            template = template,
+-            instructions = instructions,
+-        },
+-    })
+ }
+ 
+ fn target<'de, D: Deserializer<'de>>(deserializer: D) -> Result<LanguageIdentifier, D::Error> {
+     let target = LanguageIdentifier::deserialize(deserializer)?;
+     name(&target).map_err(D::Error::custom)?;
+     Ok(target)
+-}
+-
+-/// A page's texts, the page as a JPEG in base 64 when the model sees it, and
+-/// the pages before it.
+-struct Page {
+-    /// Each block and its source's language.
+-    blocks: Vec<(LayerId, LanguageIdentifier)>,
+-    texts: Vec<String>,
+-    image: Option<String>,
+-    history: Vec<Exchange>,
+-}
+-
+-pub(crate) async fn translate(
+-    task: &Task,
+-    config: &PipelineConfig,
+-    mut conversation: OwnedMutexGuard<Conversation>,
+-) -> Result<()> {
+-    let member = &task.members[0];
+-    let translator = config.translator.clone();
+-    let (read, vision, target) = (member.clone(), translator.vision, translator.target.clone());
+-    let page = tokio::task::spawn_blocking(move || {
+-        let _span = info_span!("read", stage = %Stage::Translate, page = read.index + 1).entered();
+-        page(&read, vision, &target)
+-    })
+-    .await??;
+-    let Some(page) = page else {
+-        return Ok(());
+-    };
+-    let conversation = &mut *conversation;
+-    let model = match key(Stage::Translate, config) {
+-        // A local model loads on the GPU thread, which only hands it over:
+-        // its engine runs on a thread of its own, so the turn waits off the
+-        // GPU thread, and the other stages go on.
+-        Some(key) => {
+-            let (reference, images) = (translator.model.clone(), translator.vision);
+-            task.inference(&[member], move |models| {
+-                let model = models.get(&key, |_| model::load(&reference, images))?;
+-                Ok(DynModel::clone(model))
+-            })
+-            .await?
+-        }
+-        None => {
+-            task.started(&[member]);
+-            conversation.hosted(&translator).await?
+-        }
+-    };
+-    let system = system(&translator)?;
+-    let turn = Turn::new(
+-        system,
+-        target_lang(&translator.target),
+-        &page.texts,
+-        page.image.as_deref(),
+-        translator.reasoning,
+-    );
+-    let answer = turn
+-        .take(conversation, &page.history, &model)
+-        .instrument(info_span!("llm", texts = page.texts.len()));
+-    let translations = tokio::select! {
+-        answer = answer => answer?,
+-        () = member.cancel.cancelled() => return Err(Stopped.into()),
+-    };
+-    let translated = page
+-        .blocks
+-        .into_iter()
+-        .zip(translations)
+-        .map(|((block, source), text)| Translated {
+-            block,
+-            source,
+-            text,
+-            placed: None,
+-        })
+-        .collect();
+-    // Placing measures the texts, which waits for a font that isn't in yet,
+-    // so it's done before the project is held to write them.
+-    let (read, target) = (member.clone(), translator.target.clone());
+-    let translated = tokio::task::spawn_blocking(move || {
+-        let _span = info_span!("place", stage = %Stage::Translate, page = read.index + 1).entered();
+-        let project = read.session.lock().project();
+-        placed(&project, read.page, translated, &target)
+-    })
+-    .await??;
+-    member
+-        .apply(Stage::Translate, move |session| {
+-            Ok(written(&session.project(), translated, &translator))
+-        })
+-        .await
+-}
+-
+-/// The page's texts the task works on, the page itself when the model sees
+-/// it, and the pages before it translated into `target`; `None` when it has
+-/// no text.
+-fn page(member: &Member, vision: bool, target: &LanguageIdentifier) -> Result<Option<Page>> {
+-    // A page with no scan, such as a blank one with typed text, goes
+-    // without its image.
+-    let seen = if vision { member.scan()? } else { None };
+-    let (project, image) = match seen {
+-        Some((project, scan)) => (project, Some(sight(&scan)?)),
+-        None => (member.session.lock().project(), None),
+-    };
+-    let (blocks, texts): (Vec<_>, Vec<_>) = member
+-        .blocks(&project)
+-        .into_iter()
+-        .map(|(id, block)| {
+-            let text = block.source.content.text();
+-            ((id, block.source.language.clone()), text)
+-        })
+-        .filter(|(_, text)| !text.trim().is_empty())
+-        .unzip();
+-    Ok((!texts.is_empty()).then(|| Page {
+-        blocks,
+-        texts,
+-        image,
+-        history: conversation::history(&project, member.page, target),
+-    }))
+-}
+-
+-/// The longest side of the page a model sees, in pixels: about 1,120 image
+-/// tokens to Index-Translate, above the 1,024 llama.cpp asks of Qwen-VL
+-/// models, where the whole scan took 4,050 and read no better.
+-const SIGHT: u32 = 1280;
+-
+-/// `scan` at `SIGHT` as a JPEG in base 64. Each pixel averages the scan's
+-/// under it: a fraction of Lanczos's time, and the page is on the
+-/// translation's critical path.
+-fn sight(scan: &image::DynamicImage) -> Result<String> {
+-    let page = scan.thumbnail(SIGHT, SIGHT).to_rgb8();
+-    let mut bytes = Vec::new();
+-    page.write_to(
+-        &mut std::io::Cursor::new(&mut bytes),
+-        image::ImageFormat::Jpeg,
+-    )?;
+-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+ }
+ 
+ /// A block's new translation.
+@@ -336,14 +164,6 @@
+     target
+ }
+ 
+-/// The target as PLaMo 3 Translate's chat template reads `target_lang`: the
+-/// language and the script it's [`named`] by, in lower case, such as `zh-hans`.
+-fn target_lang(target: &LanguageIdentifier) -> String {
+-    let mut target = named(target);
+-    target.region = None;
+-    target.to_string().to_ascii_lowercase()
+-}
+-
+ /// The target's plain English name from CLDR, such as Simplified Chinese, as
+ /// it's [`named`]. A language CLDR doesn't name fails, rather than going in as
+ /// its tag.
+@@ -364,7 +184,6 @@
+ 
+ #[cfg(test)]
+ mod tests {
+-    use indoc::indoc;
+     use koharu_scene::{Edit, Session};
+ 
+     use super::*;
+@@ -425,31 +244,4 @@
+         let language = LanguageIdentifier::try_from_str("xx").expect("a tag");
+         assert!(name(&language).is_err());
+     }
+-
+-    #[test]
+-    fn instructions_follow_the_whole_template() {
+-        let template = system(&TranslatorConfig::default()).expect("English names it");
+-        let config = TranslatorConfig {
+-            instructions: indoc! {"
+-
+-                シャーレはSchaleと訳す。
+-
+-                敬称は残す。
+-
+-            "}
+-            .to_owned(),
+-            ..Default::default()
+-        };
+-        assert_eq!(
+-            system(&config).expect("English names it"),
+-            formatdoc! {"
+-                {template}
+-
+-                シャーレはSchaleと訳す。
+-
+-                敬称は残す。",
+-                template = template,
+-            }
+-        );
+-    }
+-}
++}

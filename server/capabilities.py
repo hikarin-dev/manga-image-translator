@@ -28,12 +28,15 @@ IMPLEMENTATIONS = {
         ('default', 'Default', None), ('ctd', 'CTD (comic text detector)', None), ('dbconvnext', 'DBConvNext', None),
         ('paddle', 'Paddle', None), ('craft', 'CRAFT (not for manga)', None),
         ('oneocr', 'OneOCR (detects + reads text)', None), ('none', 'None', None),
+        ('koharu', 'Koharu — text, sound effects and balloons, with its own clean-up and lettering', 'Koharu'),
+        ('koharu_lines', 'Koharu + lines — Koharu, with texts read line by line and anything only the '
+                         'default detector finds', 'Koharu + lines'),
     ],
     'ocr': [
         ('48px', '48px (default, fast)', None), ('48px_exp', '48px (experimental)', '48px exp'),
         ('48px_ctc', '48px CTC', None), ('32px', '32px', None), ('mocr', 'manga-ocr (accurate, slower)', None),
         ('mocr_fast', 'manga-ocr (fast)', 'manga-ocr fast'), ('mocr_tflite', 'manga-ocr (TFLite, CPU)', 'manga-ocr TFLite'),
-        ('hayai', 'Hayai OCR (Nova)', None), ('oneocr', 'OneOCR (system engine)', None),
+        ('hayai', 'Hayai OCR (Supernova)', None), ('oneocr', 'OneOCR (system engine)', None),
     ],
     'translate': [
         ('sugoi', 'Sugoi — offline JA→EN, no key', None),
@@ -63,6 +66,13 @@ STAGE_INFO = {
     'inpaint': ('Inpainting & text removal', 'inpainter.inpainter', 'lama_large'),
     'render': ('Rendering', 'render.renderer', 'manga2eng'),
 }
+# The Koharu detector's output only Koharu's own clean-up and lettering read (stages.pipeline_path),
+# so choosing it settles these stages: what each shows in place of its choice.
+KOHARU_PROVIDES = {'inpaint': 'Koharu clean-up', 'render': 'Koharu lettering'}
+# The parameters read with the Koharu detector only, and those read with any detector; every other
+# parameter outside translation is read with the other detectors only.
+KOHARU_PARAMS = frozenset({'detector.sound_effects', 'detector.font_styles'})
+ANY_PATH_PARAMS = frozenset({'render.uppercase'})
 # Translators that send several pages per request. `user_tunable` caps are the client's choice.
 BATCHING = {
     'gemini': {'mode': 'fixed', 'default': 8, 'user_tunable': True},
@@ -90,7 +100,10 @@ _SCREEN_ON = {'translator.content_screen_enabled': True}
 # Parameters per stage. `primary` ones sit next to the implementation choice in clients;
 # `group` gathers related options; `requires` lists values other params must have for this one
 # to apply (it is omitted from a config otherwise); `omit_empty` drops an empty value and
-# `omit_when` a value that means "off" (the server's own default).
+# `omit_when` a value that means "off" (the server's own default). document() adds `applies` to a
+# parameter that only one kind of detector reads: unlike `requires`, a client doesn't show a
+# parameter whose `applies` don't hold. An implementation may carry `requires` too (it isn't
+# offered unless they hold), and `provides`: the stages its choice settles, with what each shows.
 PARAMS = {
     'detect': [
         {'key': 'detector.detection_size', 'label': 'Detection size', 'type': 'enum', 'default': 1536,
@@ -101,6 +114,8 @@ PARAMS = {
         {'key': 'detector.box_threshold', 'label': 'Box threshold (0–1)', 'type': 'number', 'min': 0, 'max': 1,
          'step': 0.05, 'default': 0.7},
         {'key': 'detector.unclip_ratio', 'label': 'Unclip ratio', 'type': 'number', 'min': 0, 'step': 0.1, 'default': 2.3},
+        {'key': 'detector.sound_effects', 'label': 'Translate sound effects', 'type': 'bool', 'default': False},
+        {'key': 'detector.font_styles', 'label': 'Match font styles', 'type': 'bool', 'default': True},
     ],
     'ocr': [
         {'key': 'ocr.bubble_ocr', 'type': 'bool', 'default': False, 'omit_when': False,
@@ -193,6 +208,8 @@ def _availability(stage, key):
         return True, None, None
     if key == 'oneocr' and sys.platform != 'win32':
         return False, 'requires Windows', None
+    if stage == 'detect' and key in stage_model.KOHARU_DETECTORS and importlib.util.find_spec('shiori_koharu') is None:
+        return False, 'native module not installed', None
     cls = stage_model.component_class(kind, key)
     if cls is None:
         return False, 'not installed on this server', None
@@ -240,6 +257,11 @@ def _builds():
 
 def document():
     builds = _builds()
+    others = [key for key, _, _ in IMPLEMENTATIONS['detect'] if key not in stage_model.KOHARU_DETECTORS]
+    koharu = {'detector.detector': list(stage_model.KOHARU_DETECTORS)}
+    lines = {'detector.detector': others}
+    # The default detector's own options, which it also reads beside Koharu's layout model.
+    finds_lines = {'detector.detector': others + ['koharu_lines']}
     stages = []
     for stage in ('detect', 'ocr', 'translate', 'inpaint', 'render'):
         label, param, default = STAGE_INFO[stage]
@@ -256,14 +278,22 @@ def document():
                 item['short'] = short
             if downloaded is not None:
                 item['downloaded'] = downloaded
+            if stage == 'detect' and key in stage_model.KOHARU_DETECTORS:
+                item['provides'] = dict(KOHARU_PROVIDES)
+            if stage == 'ocr' and not stage_model.reads_blocks(key):
+                item['requires'] = lines
             if stage == 'translate':
                 item['roles'] = ['translate']
                 if key in BATCHING:
                     item['batching'] = dict(BATCHING[key])
                 item['context'] = key in CONTEXT_TRANSLATORS
             implementations.append(item)
+        params = copy.deepcopy(PARAMS[stage])
+        for item in params if stage != 'translate' else ():
+            if item['key'] not in ANY_PATH_PARAMS:
+                item['applies'] = koharu if item['key'] in KOHARU_PARAMS else finds_lines if stage == 'detect' else lines
         stages.append({'id': stage, 'label': label, 'implementation_param': param,
-                       'implementations': implementations, 'params': copy.deepcopy(PARAMS[stage])})
+                       'implementations': implementations, 'params': params})
     body = {
         'api': 'shiori-translate', 'api_version': API_VERSION,
         # Pages come back with their pipeline data and may be sent with it (see page_data).

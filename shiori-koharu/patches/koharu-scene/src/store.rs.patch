@@ -1,0 +1,15 @@
+--- a/vendor/koharu-scene/src/store.rs
++++ b/vendor/koharu-scene/src/store.rs
+@@ -133,6 +133,12 @@
+             let _ = Self::remove(path);
+         }
+         created
++    }
++
++    /// [shiori] A project held in memory: nothing of it is written to disk,
++    /// and it is gone with the store.
++    pub(crate) fn in_memory(meta: Meta) -> Result<(Self, Project)> {
++        Self::initialize(Path::new(":memory:"), meta)
+     }
+ 
+     /// Deletes a project file and the journals beside it, which SQLite would

@@ -190,7 +190,8 @@ class Harness:
         mt = self.mt = MangaTranslator({'models_ttl': 60, 'kernel_size': 3, 'context_size': context_size})
         self.monkeypatch.setattr(mt, '_batch_translate_contexts', translate)
         self.monkeypatch.setattr(mt, '_run_mask_refinement', mask)
-        self.monkeypatch.setattr(mt, '_inpaint_stage', inpaint)
+        if inpaint is not None:   # None: the pipeline's own (test_koharu_pipeline)
+            self.monkeypatch.setattr(mt, '_inpaint_stage', inpaint)
         self.calls.clear()
         self.context_seen.clear()
         outputs, data, order = {}, {}, []

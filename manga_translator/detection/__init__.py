@@ -7,6 +7,7 @@ from .craft import CRAFTDetector
 from .paddle_rust import PaddleDetector
 from .none import NoneDetector
 from .oneocr import OneOcrDetector
+from .koharu_layout import KoharuLayout
 from .common import CommonDetector, OfflineDetector
 from ..config import Detector
 
@@ -18,6 +19,8 @@ DETECTORS = {
     Detector.paddle: PaddleDetector,
     Detector.none: NoneDetector,
     Detector.oneocr: OneOcrDetector,
+    Detector.koharu: KoharuLayout,
+    Detector.koharu_lines: KoharuLayout,    # with the default detector beside it (koharu_page)
 }
 detector_cache = {}
 
@@ -31,8 +34,10 @@ def get_detector(key: Detector, *args, **kwargs) -> CommonDetector:
 
 async def prepare(detector_key: Detector):
     detector = get_detector(detector_key)
-    if isinstance(detector, OfflineDetector):
+    if isinstance(detector, (OfflineDetector, KoharuLayout)):
         await detector.download()
+    if detector_key == Detector.koharu_lines:
+        await get_detector(Detector.default).download()
 
 async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, text_threshold: float, box_threshold: float, unclip_ratio: float,
                    invert: bool, gamma_correct: bool, rotate: bool, auto_rotate: bool = False, device: str = 'cpu', verbose: bool = False):

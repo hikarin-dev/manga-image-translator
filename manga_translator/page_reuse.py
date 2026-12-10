@@ -9,7 +9,7 @@ import numpy as np
 
 from . import page_data
 from .page_data import ORDER, STAGES
-from .stages import IMAGE_TRANSLATORS, translator_keys
+from .stages import IMAGE_TRANSLATORS, lined, pipeline_path, translator_keys
 from .utils.textblock import TextBlock
 
 
@@ -29,6 +29,11 @@ class PageRun:
         self.rejected = None                   # why the sent data was ignored, if it was
         self.decisions = {}                    # stage -> 'ran' | 'reused'
         self.image_translator = any(key in IMAGE_TRANSLATORS for key in translator_keys(config))
+        # The Koharu path's record: blocks, in place of lines and regions (page_data).
+        self.blocks = pipeline_path(config) == 'koharu'
+        # Blocks read by the default detector's lines, which the record then holds too.
+        self.lined = lined(config)
+        self.found_items, self.style_items = None, None
         # capture
         self.detection = None
         self.recognized = []
@@ -48,7 +53,7 @@ class PageRun:
                     raise ValueError('invalid from')
                 if not isinstance(keep, list) or any(stage not in page_data.KEEPABLE for stage in keep):
                     raise ValueError('invalid keep')
-                self._check(record, start)
+                (self._check_blocks if self.blocks else self._check)(record, start)
             except (ValueError, KeyError, IndexError, TypeError) as exc:
                 self.rejected = f'invalid page data: {exc}'
             else:
@@ -67,6 +72,28 @@ class PageRun:
         if ORDER[start] > ORDER['merge']:
             for item in record.get('regions') or []:
                 if not item['lines'] or any(not 0 <= i < n for i in item['lines']):
+                    raise ValueError('region refers to unknown lines')
+
+    def _check_blocks(self, record, start):
+        found = record.get('found')
+        if not isinstance(found, list) or any(len(item['box']) != 4 or len(item['bbox']) != 4 for item in found):
+            raise ValueError('found missing')
+        styles = record.get('styles')
+        if styles is not None and not isinstance(styles, list):
+            raise ValueError('invalid styles')
+        if ORDER[start] > ORDER['ocr']:
+            regions = record.get('regions')
+            if not isinstance(regions, list) or any(not isinstance(item.get('text'), str) for item in regions):
+                raise ValueError('regions without text')
+        if self.lined:
+            lines = record.get('lines')
+            if not isinstance(lines, list):
+                raise ValueError('lines missing')
+            if ORDER[start] > ORDER['ocr']:
+                read = record.get('read') or []
+                if any(not 0 <= i < len(lines) or 'text' not in lines[i] for i in read):
+                    raise ValueError('read refers to unknown lines')
+                if any(i not in read for item in record['regions'] for i in item.get('lines') or []):
                     raise ValueError('region refers to unknown lines')
 
     def restores(self, stage):
@@ -129,6 +156,33 @@ class PageRun:
         self.reused('bubbles')
         return page_data.decode_bubbles(items, shape)
 
+    def restore_found(self):
+        """(detections, each lettering's font reading or None for no readings) as the networks
+        gave them (run on the CPU pool: the masks are unpacked here)."""
+        self.found_items, self.style_items = self.prior['found'], self.prior.get('styles')
+        self.reused('detect')
+        return page_data.decode_found(self.found_items), self.style_items
+
+    def restore_lines(self):
+        """The lines detection kept for OCR, in their order."""
+        lines = page_data.detect_lines(self.prior)
+        self.detection = page_data.detected(lines)
+        return lines
+
+    def restore_blocks(self, count):
+        """Each block's reading in reading order, (text, the lines it was read from); None when
+        the data holds another number of blocks than the page has, and OCR runs."""
+        regions = self.prior.get('regions') or []
+        if len(regions) != count:
+            return None
+        self.reused('ocr')
+        lines = {}
+        if self.lined:
+            read = page_data.ocr_lines(self.prior)
+            self.ocr_done(read)
+            lines = {line._line_id: line for line in read}
+        return [(item['text'], [lines[i] for i in item.get('lines') or []]) for item in regions]
+
     # ── capture ──────────────────────────────────────────────────────────────────────────────
     def detected(self, textlines, raw):
         """(Run on the CPU pool: a new raw mask is encoded here, while other pages detect, rather
@@ -144,6 +198,22 @@ class PageRun:
             self.ran('ocr')
         self.recognized = list(textlines)
         self.lines, self.read = page_data.encode_lines(self.detection or [], self.recognized)
+
+    def found(self, detections, kernels, lines=None):
+        """What the Koharu path's detection gave; `lines`, the ones kept for OCR, when it reads by
+        line. (Run on the CPU pool: the masks are packed here.)"""
+        self.ran('detect')
+        if lines is not None:
+            self.detection = page_data.detected(lines)
+        if self.capture:
+            self.found_items, self.style_items = page_data.encode_found(detections), page_data.encode_styles(kernels)
+
+    def blocks_read(self, texts):
+        """The page's blocks, as translation receives the ones that hold text."""
+        if 'ocr' not in self.decisions:
+            self.ran('ocr')
+        self.merged_regions = list(texts)
+        self.items = page_data.encode_blocks(texts)
 
     def merged(self, regions):
         if 'merge' not in self.decisions:
@@ -179,8 +249,18 @@ class PageRun:
         record = {}
         if self.end:
             record['end'] = self.end
-        record['lines'] = self.lines if self.recognized or self.lines else [
+        lines = self.lines if self.recognized or self.lines else [
             {'pts': page_data._points(pts), 'score': page_data._score(score)} for pts, score, _ in self.detection or []]
+        if self.blocks:
+            record['found'] = self.found_items or []
+            if self.style_items is not None:
+                record['styles'] = self.style_items
+            if self.lined:
+                record['lines'], record['read'] = lines, self.read
+            if self.items is not None:
+                record['regions'] = self.items
+            return page_data.pack(record)
+        record['lines'] = lines
         record['read'] = self.read
         if self.items is not None:
             record['regions'] = self.items

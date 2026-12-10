@@ -13,7 +13,7 @@ new machine, not a hostname + certificate + inbound exposure per node.
 
 Wire protocol (AUX_PROTOCOL), after the socket is accepted:
 
-  aux → us   text    {"protocol":3,"token":…,"name":…,"version":…,"caps":{…}}   (once)
+  aux → us   text    {"protocol":4,"token":…,"name":…,"version":…,"caps":{…}}   (once)
   us  → aux  text    {"ok":true,"aux_id":…}  |  {"ok":false,"error":…} then close
   us  → aux  binary  chunk_id(4 BE) + pickle({images, config, batch_size, job_token, pages?, builds?, context?, capture?})
   us  → aux  text    {"type":"cancel","chunk":id}
@@ -47,7 +47,7 @@ if not logger.handlers:
 
 # Bump when the wire format above changes incompatibly. A mismatch is always fatal —
 # there is no negotiation, because a half-understood chunk is worse than no aux node.
-AUX_PROTOCOL = 3
+AUX_PROTOCOL = 4
 
 JOIN_TOKEN = (os.getenv('MT_AUX_TOKEN') or '').strip()
 # Aux nodes are preferred over the local worker (lower sorts first in Executors), so remote
