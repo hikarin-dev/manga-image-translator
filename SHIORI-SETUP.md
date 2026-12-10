@@ -131,31 +131,30 @@ color head, GPU). First use downloads ~140 MB (`encoder_int8.tflite`,
 `decoder_cache_fp16.tflite`, `mocr2025_vocab.csv`) into `models/ocr/`,
 sha256-verified. Implementation: `manga_translator/ocr/model_manga_ocr_tflite.py`.
 
-## OCR `hayai` (Hayai OCR v2.5 "Nova")
+## OCR `hayai` (Hayai OCR v2.7 "Supernova")
 
-Text from HuggingFace `JustANormalTinkerer/hayai-ocr-v2.5-nova` (Apache-2.0),
+Text from HuggingFace `JustANormalTinkerer/hayai-ocr-v2.7-supernova` (Apache-2.0),
 a manga-ocr fork: SigLIP2 NaFlex encoder that keeps each crop's aspect ratio
-(no squash to 224²) + 12-layer GQA decoder, trained on Manga109-s, AnimeText,
-COO onomatopoeia and synthetic data. Upstream reports JMangaBench_Mixed exact
-match 80.7% vs manga-ocr's 73.5% (CER 3.10% vs 4.68%) at the 512-patch budget
-used here. Furigana is skipped like manga-ocr does. Runs on GPU (fp16 autocast)
-in batches of 16.
+(no squash to 224²), a projector that merges 2x2 patches and reads the merged
+grid in both writing directions, and a 12-layer GQA decoder with every encoder
+depth fused into its visual tokens. Furigana is skipped like manga-ocr does.
+Upstream's own processor picks a patch budget per crop (128–512 patches).
+Runs on GPU (fp16 autocast) in batches of 64, crops ordered by size.
 
 The upstream remote code needs transformers ≥ 4.49 (`Siglip2VisionModel`),
-which this venv can't take (4.46.3 pin), so `manga_translator/ocr/hayai_nova.py`
-is a self-contained torch port: SigLIP2 vision tower + NaFlex processor ported
-from transformers 5.17 with upstream parameter names, and the upstream decoder
-verbatim except batched generation masks zero-padded vision tokens (upstream
-lets shorter crops in a batch attend to padding, so their text could depend on
-batch-mates). Verified against the official `hayai-ocr` library (transformers
-5.17) on 37 crops: preprocessing tensors bit-identical, text identical on
-CPU fp32 and on GPU fp16, and batched == one-at-a-time.
+which this venv can't take (4.46.3 pin), so
+`manga_translator/ocr/hayai_supernova.py` is a self-contained torch port:
+SigLIP2 vision tower ported from transformers 5.17 with upstream parameter
+names, upstream's image processor and decoder, cross-checked against Koharu's
+Rust port of the same revision. Batched generation masks the zero-padded vision
+tokens, so a crop reads the same alone or in a batch; on CUDA the decode steps
+replay as CUDA graphs. Upstream's test crop reads exactly as upstream asserts.
 
 Region handling and prob/font colors are inherited from `mocr_fast` (48px CTC
 color head). Text still goes through manga-ocr's `post_process` (full-width,
 no whitespace) so downstream sees the same format. First use downloads ~630 MB
-(`hayai-nova.safetensors`, `hayai-nova-tokenizer.json`) into `models/ocr/` from a
-pinned HF revision, sha256-verified. Implementation:
+(`hayai-supernova.safetensors`, `hayai-supernova-tokenizer.json`) into
+`models/ocr/` from a pinned HF revision, sha256-verified. Implementation:
 `manga_translator/ocr/model_hayai.py`. Background and alternatives:
 `shiori/plans/ocr-candidates.md`.
 

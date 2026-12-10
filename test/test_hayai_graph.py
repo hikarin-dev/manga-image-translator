@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 import torch
 
-from manga_translator.ocr.hayai_nova import HayaiModel, _DecodeGraph, preprocess
+from manga_translator.ocr.hayai_supernova import HayaiModel, _DecodeGraph, preprocess
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='needs CUDA')
 
