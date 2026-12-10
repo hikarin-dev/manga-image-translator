@@ -158,6 +158,13 @@
     font: inherit; padding: 6px 14px; border-radius: 7px; cursor: pointer;
     border: 1px solid var(--border); background: var(--plane); color: var(--text-primary);
   }
+  .btn.small { padding: 2px 10px; font-size: 12px; }
+
+  /* In-progress job: delivered pages against the job's total, one series against a known
+     maximum. Neutral track like the other meters here: a blue one reads as full when empty. */
+  .progress { display: grid; gap: 5px; min-width: 130px; }
+  .progress .track { height: 6px; background: var(--muted-fill); border-radius: 3px; overflow: hidden; }
+  .progress .track > span { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width .4s; }
 </style>
 </head>
 <body>
@@ -177,11 +184,12 @@
     <div class="scroll"><table>
       <thead><tr>
         <th>Node</th><th>Type</th><th>State</th><th>Version</th>
-        <th class="num">Chunks</th><th class="num">Connected</th><th>Hardware</th>
+        <th class="num">Chunks</th><th class="num">Connected</th><th>Hardware</th><th id="poolact" hidden></th>
       </tr></thead>
       <tbody id="pool"></tbody>
     </table></div>
     <div class="empty" id="poolempty" hidden>No executors registered — nothing can run right now.</div>
+    <p class="err" id="poolerr" style="margin:10px 2px 0" hidden></p>
   </div>
 
   <div class="card">
@@ -229,7 +237,7 @@ function kpi(label, value, unit, note) {
 
 function renderKpis(d) {
   const q = d.queue || {}, w = d.workers || {}, t = d.today || {};
-  const ready = (d.executors || []).filter(e => !e.reserve).length;
+  const ready = (d.executors || []).filter(e => !e.reserve && !e.paused).length;
   $('kpis').innerHTML = [
     kpi('Live jobs', q.live_jobs ?? 0, '', `${q.active ?? 0} active · ${q.waiting ?? 0} waiting`),
     kpi('Executors', `${w.busy ?? 0}/${w.registered ?? 0}`, '', ready ? `${ready} in normal rotation` : 'fallback only'),
@@ -240,10 +248,17 @@ function renderKpis(d) {
   ].join('');
 }
 
-function renderPool(list) {
+function renderPool(list, full) {
+  // Skip a refresh while a button is being pressed: replacing it mid-click swallows the click.
+  if ($('pool').matches(':active')) return;
   const rows = (list || []).map(e => {
-    let cls = 'idle', word = 'Idle';
-    if (e.busy) { cls = 'busy'; word = 'Translating'; }
+    let cls = 'idle', word = 'Idle', tip = '';
+    if (e.paused) {
+      // A paused node still finishes the chunk it holds before it goes quiet.
+      cls = e.busy ? 'warn' : 'idle'; word = e.busy ? 'Pausing' : 'Paused';
+      tip = e.busy ? 'Finishing its current chunk; takes no new work' : 'Takes no new work until resumed';
+    }
+    else if (e.busy) { cls = 'busy'; word = 'Translating'; }
     else if (e.reserve) { cls = 'warn'; word = 'Reserve'; }
     else { cls = 'good'; word = 'Ready'; }
     const caps = e.caps && e.caps.gpu
@@ -252,16 +267,44 @@ function renderPool(list) {
     return `<tr>
       <td>${esc(e.name || e.id)}</td>
       <td>${e.kind === 'aux' ? 'Aux node' : 'Local'}</td>
-      <td><span class="state"><span class="dot ${cls}"></span>${word}</span></td>
+      <td><span class="state" title="${esc(tip)}"><span class="dot ${cls}"></span>${word}</span></td>
       <td class="mono">${esc(e.version || '—')}</td>
       <td class="num">${e.chunks_done ?? '—'}</td>
       <td class="num">${dur(e.connected_s)}</td>
       <td>${caps}</td>
+      ${full ? `<td>${e.kind === 'aux'
+        ? `<button class="btn small" data-node="${esc(e.id)}" data-pause="${e.paused ? 0 : 1}">${e.paused ? 'Resume' : 'Pause'}</button>`
+        : ''}</td>` : ''}
     </tr>`;
   });
+  $('poolact').hidden = !full;
+  // New rows would drop keyboard focus from a button; put it back on the same node's.
+  const focused = $('pool').contains(document.activeElement) && document.activeElement.dataset.node;
   $('pool').innerHTML = rows.join('');
+  if (focused) $('pool').querySelector(`button[data-node="${CSS.escape(focused)}"]`)?.focus();
   $('poolempty').hidden = rows.length > 0;
 }
+
+// Pause / resume (loopback only: the route is not reachable through the tunnel).
+$('pool').addEventListener('click', async e => {
+  const b = e.target.closest('button[data-node]');
+  if (!b) return;
+  // No disabling while in flight: that would drop keyboard focus, and the request sets an
+  // explicit state, so a double click is harmless.
+  const pause = b.dataset.pause === '1';
+  $('poolerr').hidden = true;
+  try {
+    const r = await fetch(`/aux/nodes/${encodeURIComponent(b.dataset.node)}/pause`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paused: pause }),
+    });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'HTTP ' + r.status);
+  } catch (err) {
+    $('poolerr').textContent = `Could not ${pause ? 'pause' : 'resume'} the node: ${err.message}`;
+    $('poolerr').hidden = false;
+  }
+  load();
+});
 
 function renderGpu(g) {
   if (!g) {
@@ -283,8 +326,24 @@ function renderGpu(g) {
 let JOBS = [];
 let FULL = false;
 
-function renderJobs(list, full) {
-  const jobs = (list || []).slice().reverse();   // newest first in the table
+const LIVE_WORDS = { running: 'Translating', starting: 'Starting', cancelling: 'Cancelling' };
+const liveWord = j => j.state === 'waiting' ? `Queued · #${j.queue}` : (LIVE_WORDS[j.state] || 'In progress');
+
+function progress(j) {
+  const pct = j.pages ? Math.min(100, (j.emitted / j.pages) * 100) : 0;
+  const on = (j.nodes || []).length ? ` · on ${j.nodes.join(', ')}` : '';
+  return `<div class="progress" title="${esc(`${j.emitted} of ${j.pages} pages delivered${on}`)}">
+      <span class="state"><span class="dot ${j.state === 'running' || j.state === 'starting' ? 'busy' : 'idle'}"></span>${
+        esc(liveWord(j))}${j.state === 'running' ? ` · ${Math.floor(pct)}%` : ''}</span>
+      <span class="track"><span style="width:${pct.toFixed(1)}%"></span></span>
+    </div>`;
+}
+
+function renderJobs(list, live, full) {
+  // Skip a refresh while a row is being pressed: replacing it mid-click swallows the click.
+  if ($('jobs').matches(':active')) return;
+  // Jobs still in progress on top, then finished ones; newest first within each.
+  const jobs = (live || []).slice().reverse().concat((list || []).slice().reverse());
   JOBS = jobs; FULL = full;
   $('jobsempty').hidden = jobs.length > 0;
   $('jobshint').hidden = !(full && jobs.length);
@@ -327,7 +386,7 @@ function renderJobs(list, full) {
       <td class="num">${spp ? spp.toFixed(2) + 's' : '—'}</td>
       <td class="num">${dur(j.compute_s)}</td>
       ${full ? `<td class="num">${j.llm_cost_usd ? '$' + j.llm_cost_usd.toFixed(4) : '—'}</td>` : ''}
-      <td><span class="state"><span class="dot ${cls}"></span>${word}</span></td>
+      <td>${j.live ? progress(j) : `<span class="state"><span class="dot ${cls}"></span>${word}</span>`}</td>
     </tr>`;
   }).join('');
 }
@@ -352,7 +411,7 @@ function openDetail(j) {
     .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('') + `</dl>`;
 
   const spp = j.sec_per_page ?? (j.pages ? j.wall_s / j.pages : 0);
-  $('dtitle').textContent = `Job ${j.token || ''}`;
+  $('dtitle').textContent = `Job ${j.token || ''}` + (j.live ? ' · in progress' : '');
   $('dsub').textContent = (j.ts || '').replace('T', ' ');
   $('dbody').innerHTML = `
     <section><h4>Request</h4>${kv([
@@ -365,10 +424,11 @@ function openDetail(j) {
       ['Source', j.source_url
         ? `<a href="${esc(j.source_url)}" target="_blank" rel="noopener noreferrer">${esc(j.source_url)}</a>`
         : '<span class="sub">not supplied</span>'],
-      ['Outcome', j.cancelled ? 'Cancelled' : (j.failed ? `Partial — ${j.failed} page(s) failed` : (j.emitted != null && j.emitted < j.pages ? 'Incomplete' : 'Complete'))],
+      ['Outcome', j.live ? liveWord(j) : j.cancelled ? 'Cancelled' : (j.failed ? `Partial — ${j.failed} page(s) failed` : (j.emitted != null && j.emitted < j.pages ? 'Incomplete' : 'Complete'))],
     ])}</section>
     <section><h4>Throughput</h4>${kv([
       ['Pages', `${j.emitted ?? 0} of ${j.pages ?? 0} delivered`],
+      ['Running on', j.live && (j.nodes || []).length ? esc(j.nodes.join(', ')) : undefined],
       ['Wall time', dur(j.wall_s)],
       ['Seconds per page', spp ? spp.toFixed(2) + 's' : '—'],
       ['Worker chunk time', dur(j.compute_s)],
@@ -397,15 +457,15 @@ $('jobs').addEventListener('click', e => {
 $('dclose').addEventListener('click', () => $('detail').close());
 
 let fails = 0;
-async function tick() {
+async function load() {
   try {
     const r = await fetch('/dashboard/data', { cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     renderKpis(d);
-    renderPool(d.executors);
+    renderPool(d.executors, !!d.full);
     renderGpu(d.gpu);
-    renderJobs(d.recent_jobs, !!d.full);
+    renderJobs(d.recent_jobs, d.ongoing_jobs, !!d.full);
     $('uptime').textContent = 'up ' + dur(d.uptime_s);
     $('livedot').className = 'dot good';
     $('live').textContent = 'live · updated ' + new Date().toLocaleTimeString();
@@ -418,6 +478,9 @@ async function tick() {
     $('err').textContent = `Could not reach /dashboard/data (${e.message}). Retrying…`;
     $('err').className = 'err';
   }
+}
+async function tick() {
+  await load();
   // Back off when the server is down so a closed laptop isn't hammering a dead port.
   setTimeout(tick, fails > 3 ? 15000 : 3000);
 }

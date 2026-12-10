@@ -20,6 +20,8 @@ Config comes from the environment (the repo's gitignored .env is loaded on impor
   MT_ACCESS_TOKEN        shared secret required from external clients (empty = off)
   MT_ACCOUNT_URL, MT_ACCOUNT_SECRET   account keys as well (account_keys.py; empty = off)
   MT_ALLOWED_ORIGINS     comma-separated CORS origins for browser clients
+                         (shiori-app://shiori: Shiori Desktop's window until 1.0.14; its
+                         windows since come from 127.0.0.1:47153-47162, always allowed)
   MT_MAX_BODY_MB         per-request body cap for external requests   (default 120)
   MT_MAX_PAGE_MB         per-page byte cap for external uploads       (default 8)
   MT_MAX_PAGES_PER_JOB   page cap per external translation job        (default 150)
@@ -92,8 +94,10 @@ def resolve_key(presented: str) -> str | None:
 
 ALLOWED_ORIGINS = [o.strip().rstrip('/') for o in (
     os.getenv('MT_ALLOWED_ORIGINS')
-    or 'https://hikarin-dev.github.io,http://localhost:5500,http://127.0.0.1:5500'
+    or 'https://hikarin-dev.github.io,http://localhost:5500,http://127.0.0.1:5500,shiori-app://shiori'
 ).split(',') if o.strip()]
+# Shiori Desktop's windows come from its own local server: 127.0.0.1 on one of its ten ports.
+ALLOWED_ORIGINS += [o for o in (f'http://127.0.0.1:{port}' for port in range(47153, 47163)) if o not in ALLOWED_ORIGINS]
 
 MAX_BODY_BYTES = int(float(os.getenv('MT_MAX_BODY_MB', '120')) * 1024 * 1024)
 MAX_PAGE_BYTES = int(float(os.getenv('MT_MAX_PAGE_MB', '8')) * 1024 * 1024)
@@ -133,6 +137,9 @@ _LOOPBACK = {'127.0.0.1', '::1', 'localhost'}
 # Allowed = MT_DASHBOARD_IPS (exact addresses or CIDR) plus, automatically, the address of
 # every aux node currently connected — a node dials in from the machine its operator is
 # sitting at, so the people lending GPUs can watch the pool without you curating a list.
+#
+# The page is also at the root ('/', handled on its own in EdgeGate: the same address also
+# answers the open ping).
 DASHBOARD_PATHS = {'/dashboard', '/dashboard/data'}
 
 
@@ -200,11 +207,15 @@ class EdgeGate:
         state['client_ip'] = cf_ip or client
         # Overwritten below once an external caller's key is resolved. Loopback needs no key.
         state['key'] = '' if external else 'local'
+        state['plan'] = ''      # an account's plan, once its key is resolved
         if external:
             path = scope.get('path') or '/'
             if path == '/':
-                # Keep the app's reachability ping working, but don't serve the local
-                # web UI (whose endpoints are blocked out here anyway) to the internet.
+                # The dashboard for an address allowed to see it ("operator dashboard" above);
+                # for everyone else the open reachability ping, which says nothing of a page
+                # being here. No refusal is logged: this is where pings land.
+                if dashboard_allowed(state['client_ip']):
+                    return await self.app(scope, receive, send)
                 return await self._respond(send, 200, b'Shiori translation server is running.\n',
                                            content_type=b'text/plain; charset=utf-8')
             if path == '/dashboard/feedback' or path.startswith('/dashboard/feedback/'):
@@ -235,11 +246,13 @@ class EdgeGate:
                 if key is None:
                     # Not one of the named keys: it may be an account's (account_keys.py).
                     try:
-                        key = await account_keys.KEYS.resolve(presented)
+                        account = await account_keys.KEYS.resolve(presented)
                     except account_keys.Suspended:
                         return await self._reject(send, 403, 'account suspended')
                     except account_keys.Unavailable:
                         return await self._reject(send, 503, 'account service unavailable, try again shortly')
+                    if account:
+                        key, state['plan'] = account.name, account.plan
                 if key is None:
                     return await self._reject(send, 401, 'access token missing or wrong')
                 state['key'] = key
@@ -288,17 +301,23 @@ def validate_pages(images: list) -> str | None:
 
 _starts: dict[str, deque] = {}
 
+# Plans whose accounts are not held to MAX_JOBS_PER_IP. For now (the owner's call, 2026-12-07)
+# a tier 1 account may queue as many translations as the server takes (MAX_LIVE_JOBS); its jobs
+# still count toward the cap of anyone else at the same address.
+PLANS_WITHOUT_JOB_CAP = {'tier1'}
 
-def check_admission(ip: str, pages: int) -> tuple[int, str] | None:
+
+def check_admission(ip: str, pages: int, plan: str = '') -> tuple[int, str] | None:
     """Gate creating a NEW job for an external client. Returns (status, detail) to reject,
-    None to admit. Counting the start happens here, so only admitted jobs consume quota."""
+    None to admit. Counting the start happens here, so only admitted jobs consume quota.
+    `plan` is the caller's account plan, if its key is an account's."""
     from server import gallery_jobs
     if pages > MAX_PAGES_PER_JOB:
         return 413, f'too many pages (max {MAX_PAGES_PER_JOB} per translation)'
     live = gallery_jobs.live_job_count()
     if live >= MAX_LIVE_JOBS:
         return 503, f'server is at capacity ({live} jobs queued) — try again in ~{live * 2} min'
-    if gallery_jobs.live_jobs_for_ip(ip) >= MAX_JOBS_PER_IP:
+    if plan not in PLANS_WITHOUT_JOB_CAP and gallery_jobs.live_jobs_for_ip(ip) >= MAX_JOBS_PER_IP:
         return 429, 'you already have a translation running — wait for it to finish'
     q = _starts.setdefault(ip, deque())
     now = time.time()

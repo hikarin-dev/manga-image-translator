@@ -85,7 +85,11 @@ class Executors:
                 return
 
     def _eligible(self, gallery: bool) -> List[ExecutorInstance]:
-        pool = [x for x in self.list if gallery or not getattr(x, 'gallery_only', False)]
+        # A paused executor (an aux node paused from the dashboard) is neither offered work nor
+        # counted as capacity; a chunk it already holds runs to the end. Dropped before the
+        # reserve rule, so pausing every aux node hands the work to a reserve worker.
+        pool = [x for x in self.list if (gallery or not getattr(x, 'gallery_only', False))
+                and not getattr(x, 'paused', False)]
         # A reserve executor stands in only when nothing else can serve this kind of task. Note
         # this is evaluated per task kind, so under --lazy the local worker is still the one
         # that runs single-image work (aux nodes are gallery-only) while sitting out galleries.

@@ -97,6 +97,21 @@ def test_historical_and_text_only_reports_are_explicitly_incomplete(evidence, tm
     assert set(ref['missing']) == {'pipeline', 'study_background'}
 
 
+def test_a_page_translated_without_snapshots_is_reported_without_its_steps(evidence, tmp_path):
+    # Its pipeline data names only the translation that made it, which is all the app keeps when
+    # snapshots are off (the default); the app marks the pipeline missing.
+    report, assets = evidence
+    for mask in report['pipeline']['masks'].values():
+        del assets[mask['path']]
+    report['pipeline'] = {'job': 'mfz3k2ab', 'masks': {}}
+    report['missing'] = ['pipeline']
+    ref = feedback.save_archive(feedback.encode(report, assets), tmp_path / 'feedback')
+    assert ref['fidelity'] == 'incomplete'
+    assert ref['missing'] == ['pipeline']
+    manifest, _ = feedback.decode(feedback.export_archive(ref['report_id'], ref['archive_sha256'], tmp_path / 'feedback'))
+    assert manifest['pipeline'] == {'job': 'mfz3k2ab', 'masks': {}}, 'which translation made the page is kept'
+
+
 def test_archive_names_hashes_and_export_identity_are_validated(evidence, tmp_path):
     report, assets = evidence
     with pytest.raises(ValueError, match='unexpected'):

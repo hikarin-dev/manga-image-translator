@@ -57,6 +57,11 @@ ALLOW_VERSION_SKEW = (os.getenv('MT_AUX_ALLOW_VERSION_SKEW') or '').strip().lowe
 
 _ids = itertools.count(1)
 
+# Nodes the operator paused from the dashboard, by name rather than by connection: a node
+# redials on its own after a dropped socket, and a pause has to outlast that. Memory only, so a
+# server restart resumes every node.
+_paused: set[str] = set()
+
 
 def code_version() -> str:
     """Identity of the code+models this process is running, so a node on a different commit
@@ -111,6 +116,11 @@ class AuxInstance:
     @property
     def label(self) -> str:
         return f'{self.name}({self.aux_id})'
+
+    @property
+    def paused(self) -> bool:
+        """Offered no new chunk while set (Executors._eligible); the one it has still finishes."""
+        return self.name in _paused
 
     def free_executor(self):
         self.busy = False
@@ -282,18 +292,33 @@ async def handle_join(ws) -> None:
                         f'(pool now {executor_instances.capacity()} executors)')
 
 
+def set_paused(aux_id: str, paused: bool) -> bool:
+    """Pause or resume the connected node with this id. False when there is none. Two nodes that
+    share a name pause together — the name is what identifies a node across reconnects."""
+    for x in executor_instances.list:
+        if isinstance(x, AuxInstance) and x.aux_id == aux_id:
+            if paused:
+                _paused.add(x.name)
+            else:
+                _paused.discard(x.name)
+            logger.info(f'aux node {"paused" if paused else "resumed"}: {x.label}')
+            return True
+    return False
+
+
 def nodes() -> list[dict]:
     """Operator view of the pool. Local-only — an aux roster is not public information."""
     out = []
     for x in executor_instances.list:
         if isinstance(x, AuxInstance):
             out.append({"id": x.aux_id, "kind": "aux", "name": x.name, "version": x.version,
-                        "busy": x.busy, "reserve": False, "priority": x.priority, "caps": x.caps,
+                        "busy": x.busy, "paused": x.paused, "reserve": False,
+                        "priority": x.priority, "caps": x.caps,
                         "chunks_done": x.chunks_done,
                         "connected_s": round(time.monotonic() - x.joined_at)})
         else:
             out.append({"id": "local", "kind": "local", "name": getattr(x, 'label', 'local'),
-                        "version": code_version(), "busy": x.busy,
+                        "version": code_version(), "busy": x.busy, "paused": False,
                         # True under --lazy: present as a fallback, not part of normal capacity.
                         "reserve": bool(getattr(x, 'reserve', False)),
                         "priority": getattr(x, 'priority', 100), "caps": {},

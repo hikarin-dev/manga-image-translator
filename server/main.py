@@ -13,7 +13,7 @@ import asyncio
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 
-from fastapi import FastAPI, Request, HTTPException, Header, UploadFile, File, Form, WebSocket
+from fastapi import FastAPI, Request, HTTPException, Header, UploadFile, File, Form, WebSocket, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, HTMLResponse, FileResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -94,9 +94,23 @@ async def aux_nodes() -> dict:
     """Which nodes are in the pool right now. Local-only: not in edge.PUBLIC_PATHS."""
     return {"executors": aux_pool.nodes()}
 
+@app.post("/aux/nodes/{aux_id}/pause", tags=["internal-api"])
+async def aux_pause(aux_id: str, paused: bool = Body(..., embed=True)) -> dict:
+    """Pause or resume one aux node (the dashboard's per-node button). A paused node finishes the
+    chunk it has and is offered nothing new until resumed. Local-only, like /aux/nodes. The JSON
+    body keeps a cross-site form post from reaching it: a foreign page would need a CORS
+    preflight, and that fails."""
+    if not aux_pool.set_paused(aux_id, paused):
+        raise HTTPException(404, detail="no aux node with that id is connected")
+    # Resumed capacity: waiting tasks re-check now rather than at their next 5-second tick.
+    await task_queue.update_event()
+    return {"executors": aux_pool.nodes()}
+
+@app.get("/", response_class=HTMLResponse, tags=["ui"])
 @app.get("/dashboard", response_class=HTMLResponse, tags=["ui"])
 async def dashboard(req: Request) -> HTMLResponse:
-    """Operator dashboard: pool state, queue, today's totals, recent jobs.
+    """Operator dashboard: pool state, queue, today's totals, recent jobs. One page at two
+    addresses, the root and /dashboard.
 
     Always available on loopback. Through the tunnel it is address-gated rather than
     token-gated (a browser navigation cannot carry X-Access-Token): reachable from
@@ -306,7 +320,7 @@ async def start_gallery(req: Request, image: list[UploadFile] = File(...), stage
             return {"token": job_token, "part": part, "received": True}
         images = assembled
     if external:
-        rejected = edge.check_admission(client_ip, len(images))
+        rejected = edge.check_admission(client_ip, len(images), str(getattr(req.state, 'plan', '') or ''))
         if rejected:
             raise HTTPException(rejected[0], detail=rejected[1])
     # Nothing can run this job: --delegate-only with no aux node connected. Refuse now with a
@@ -487,7 +501,7 @@ async def batch_images(req: Request, data: BatchTranslateRequest):
             headers={"Content-Disposition": "attachment; filename=translated_images.zip"}
         )
 
-@app.get("/", response_class=HTMLResponse,tags=["ui"])
+@app.get("/local", response_class=HTMLResponse,tags=["ui"])
 async def index() -> HTMLResponse:
     script_directory = Path(__file__).parent
     html_file = script_directory / "index.html"

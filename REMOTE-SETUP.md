@@ -118,7 +118,9 @@ Then translate a small gallery from the app with the tunnel URL + token set.
 
 ## Operator dashboard
 
-Pool state, queue depth, GPU meters, today's totals and recent jobs, at `/dashboard`.
+Pool state, queue depth, GPU meters, today's totals and recent jobs, at `/dashboard` and,
+the same page, at the server's root. The translator's own page for trying one image is at
+`/local`, on this machine only.
 
 - **Locally: always on**, no configuration — `http://127.0.0.1:5003/dashboard`. (5003 is the
   server; 5004 is its internal worker and has no dashboard.)
@@ -130,7 +132,10 @@ Pool state, queue depth, GPU meters, today's totals and recent jobs, at `/dashbo
   - **automatically, every aux node currently connected**, so whoever is lending a GPU can
     watch the pool without being added to a list. Access lapses when their node disconnects.
 
-  Anyone else gets a 404 — not a 403 — so the page's existence isn't advertised.
+  Anyone else gets the plain "running" line every caller of the root gets (a 404 — not a
+  403 — at `/dashboard`), so the page's existence isn't advertised. To learn which address
+  to allow, open `/dashboard` from it: the server's console names each address it refused
+  there. The root logs nothing, since pings land on it.
 
 This allowlist is only trustworthy because the tunnel is the sole way in: with no forwarded
 port, every external request arrives via cloudflared and `cf-connecting-ip` is stamped by

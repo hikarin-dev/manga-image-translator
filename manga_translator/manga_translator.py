@@ -52,6 +52,9 @@ from .rendering.bubble_seg import detect_bubbles
 from . import stages as stage_model
 from .page_reuse import PageRun
 from .utils.executors import run_cpu, run_proc, submit_gpu, prewarm_proc_pool, trim_memory
+# The idle unload's release (MangaTranslator._release_memory) uses trim_memory's steps, imported here
+# rather than shared in executors: that module is hashed into the merge stage's build.
+from .utils.executors import _gpu_loops, _empty_cuda_cache, _heapmin
 from .utils.profiling import bind_run_telemetry
 from .utils.profiling import Profiler
 
@@ -811,8 +814,16 @@ class MangaTranslator:
                 await unload_upscaling(model)
             case 'translation':
                 await unload_translation(model)
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()  # empty CUDA cache
+
+    async def _release_memory(self):
+        """Unloading only drops references, and a dropped model can sit in a reference cycle
+        (Hayai's CUDA graphs point back at their model): collect it, then give back PyTorch's
+        cached VRAM and the C heap's free pages, as trim_memory does between chunks."""
+        import gc
+        gc.collect()
+        if _gpu_loops:
+            await submit_gpu(_empty_cuda_cache(), next(iter(_gpu_loops)))
+        await run_cpu(_heapmin)
 
     # Background models cleanup job.
     async def _detector_cleanup_job(self):
@@ -821,11 +832,15 @@ class MangaTranslator:
                 await asyncio.sleep(1)
                 continue
             now = time.time()
+            unloaded = False
             for (tool, model), last_used in list(self._model_usage_timestamps.items()):
                 if now - last_used > self.models_ttl:
                     self._pipeline_warm = False
                     await self._unload_model(tool, model)
                     del self._model_usage_timestamps[(tool, model)]
+                    unloaded = True
+            if unloaded:
+                await self._release_memory()
             await asyncio.sleep(1)
 
     async def _run_ocr(self, config: Config, ctx: Context):

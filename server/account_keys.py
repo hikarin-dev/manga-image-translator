@@ -15,6 +15,7 @@ import hashlib
 import logging
 import os
 import time
+from typing import NamedTuple
 
 import httpx
 from dotenv import load_dotenv
@@ -39,6 +40,12 @@ class Suspended(Exception):
     """The key is an account's, and that account may not translate."""
 
 
+class Account(NamedTuple):
+    """Whose a key is: the name its jobs are recorded under, and the id of the account's plan."""
+    name: str
+    plan: str
+
+
 class AccountKeys:
     def __init__(self, url: str, secret: str, ask=None, clock=time.monotonic, transport=None):
         self.url = (url or '').strip().rstrip('/')
@@ -53,15 +60,15 @@ class AccountKeys:
     def enabled(self) -> bool:
         return bool(self.url and self.secret)
 
-    async def resolve(self, presented: str) -> str | None:
-        """The name a job by this key is recorded under, or None if it is no account's key.
+    async def resolve(self, presented: str) -> Account | None:
+        """The account this key is, or None if it is no account's key.
         Raises Suspended, or Unavailable when nobody could say."""
         if not self.enabled or not presented.startswith(KEY_PREFIX) or len(presented) > 200:
             return None
         digest = hashlib.sha256(presented.encode('utf-8')).hexdigest()
         held, now = self._held.get(digest), self._clock()
         if held and now - held[1] < (FRESH_S if held[0] else UNKNOWN_S):
-            return self._name(held[0])
+            return self._account(held[0])
         # One question per key at a time, however many requests are waiting on it.
         asking = self._asking.get(digest)
         if asking is None:
@@ -71,24 +78,24 @@ class AccountKeys:
             answer = await asyncio.shield(asking)
         except Unavailable:
             if held and held[0] and now - held[1] < STALE_S:
-                return self._name(held[0])
+                return self._account(held[0])
             raise
         if len(self._held) >= MOST_HELD:
             for old in sorted(self._held, key=lambda d: self._held[d][1])[:MOST_HELD // 10]:
                 del self._held[old]
         self._held[digest] = (answer, self._clock())
-        return self._name(answer)
+        return self._account(answer)
 
     @staticmethod
-    def _name(answer) -> str | None:
+    def _account(answer) -> Account | None:
         if answer is None:
             return None
         if answer.get('state') != 'active':
             raise Suspended()
-        return f'acct:{answer["account"]}'
+        return Account(f'acct:{answer["account"]}', str(answer.get('plan') or ''))
 
     async def _ask_service(self, key: str):
-        """The account service's answer for a key ({account, state, limits}), None for a key
+        """The account service's answer for a key ({account, state, plan, limits}), None for a key
         it does not know. Anything else it says, or silence, is Unavailable."""
         try:
             async with httpx.AsyncClient(timeout=TIMEOUT_S, transport=self._transport) as client:

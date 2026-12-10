@@ -579,6 +579,32 @@ def queue_snapshot() -> dict:
             'waiting': len(waiting), 'uploads_pending': len(_uploads)}
 
 
+def live_jobs() -> list[tuple]:
+    """Every job the scheduler owns, oldest first, as (sched job, state, queue position, the
+    executors running its chunks). state: 'waiting' (beyond the served clients; the position is
+    its place in line), 'starting' (served, but no chunk on an executor yet), 'running', or
+    'cancelling' (cancelled, its chunks still unwinding)."""
+    from server.myqueue import running_galleries
+    _, waiting = _served_jobs()
+    out = []
+    for token in _sched_order:
+        sj = _sched.get(token)
+        if sj is None:
+            continue
+        holders = list(running_galleries.get(token) or ())
+        position = 0
+        if sj.cancelled or sj.job.status != 'running':
+            state = 'cancelling'
+        elif token in waiting:
+            state, position = 'waiting', waiting.index(token) + 1
+        elif holders or sj.emitted or sj.chunks_done:
+            state = 'running'     # includes a gap between two of its chunks
+        else:
+            state = 'starting'
+        out.append((sj, state, position, holders))
+    return out
+
+
 def _record(sj: _SchedJob, cancelled: bool = False) -> None:
     """Fold a retired job into the metrics exactly once (a cancel can race the final
     chunk's summary — whichever path retires the job first wins)."""

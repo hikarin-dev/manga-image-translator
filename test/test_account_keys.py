@@ -7,11 +7,12 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from server import account_keys, edge
-from server.account_keys import AccountKeys, Suspended, Unavailable
+from server import account_keys, edge, gallery_jobs
+from server.account_keys import Account, AccountKeys, Suspended, Unavailable
 
 URL, SECRET = 'https://translate.example/account/api', 'the-two-servers-secret'
-JANE = {'account': 'jane-id', 'state': 'active', 'limits': {}}
+JANE = {'account': 'jane-id', 'state': 'active', 'plan': 'tier1', 'limits': {}}
+AS_JANE = Account('acct:jane-id', 'tier1')
 
 
 class Service:
@@ -42,12 +43,12 @@ def test_a_known_key_is_named_by_its_account_and_asked_about_once_in_five_minute
     service, clock = Service(shiori_jane=JANE), Clock()
     k = keys(service, clock)
     async def run():
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         clock.now += 299
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         assert service.asked == ['shiori_jane']
         clock.now += 1
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         assert service.asked == ['shiori_jane', 'shiori_jane']
     asyncio.run(run())
 
@@ -63,7 +64,7 @@ def test_an_unknown_key_is_refused_and_not_asked_about_again_for_a_minute():
         # Made since: found within the minute after.
         service.answers['shiori_nobody'] = JANE
         clock.now += 1
-        assert await k.resolve('shiori_nobody') == 'acct:jane-id'
+        assert await k.resolve('shiori_nobody') == AS_JANE
     asyncio.run(run())
 
 
@@ -84,7 +85,7 @@ def test_a_removed_key_stops_working_once_the_held_answer_is_five_minutes_old():
     service, clock = Service(shiori_jane=JANE), Clock()
     k = keys(service, clock)
     async def run():
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         del service.answers['shiori_jane']
         clock.now += 300
         assert await k.resolve('shiori_jane') is None
@@ -107,10 +108,10 @@ def test_account_service_down_a_held_answer_stands_in_for_six_hours_and_a_new_ke
     service, clock = Service(shiori_jane=JANE), Clock()
     k = keys(service, clock)
     async def run():
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         service.down = True
         clock.now += 6 * 3600 - 1
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         with pytest.raises(Unavailable):
             await k.resolve('shiori_new')
         clock.now += 1
@@ -118,7 +119,7 @@ def test_account_service_down_a_held_answer_stands_in_for_six_hours_and_a_new_ke
             await k.resolve('shiori_jane')
         # Back up: asked again, and answered.
         service.down = False
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         assert await k.resolve('shiori_new') is None
     asyncio.run(run())
 
@@ -131,7 +132,7 @@ def test_requests_arriving_together_ask_once():
         waiting = [asyncio.ensure_future(k.resolve('shiori_jane')) for _ in range(5)]
         await asyncio.sleep(0)
         service.gate.set()
-        assert await asyncio.gather(*waiting) == ['acct:jane-id'] * 5
+        assert await asyncio.gather(*waiting) == [AS_JANE] * 5
     asyncio.run(run())
     assert service.asked == ['shiori_jane']
 
@@ -152,7 +153,7 @@ def test_the_question_as_the_account_service_gets_it_and_each_of_its_answers():
         }[key]
     k = AccountKeys(URL + '/', SECRET, transport=httpx.MockTransport(service))
     async def run():
-        assert await k.resolve('shiori_jane') == 'acct:jane-id'
+        assert await k.resolve('shiori_jane') == AS_JANE
         assert await k.resolve('shiori_nobody') is None
         for key in ['shiori_wrong-address', 'shiori_wrong-secret', 'shiori_broken', 'shiori_odd']:
             with pytest.raises(Unavailable):
@@ -167,7 +168,7 @@ def gate(monkeypatch, service, named=None):
     app = FastAPI()
     @app.get('/stats')
     def stats(request: Request):
-        return {'key': request.state.key}
+        return {'key': request.state.key, 'plan': request.state.plan}
     app.add_middleware(edge.EdgeGate)
     return TestClient(app)
 
@@ -176,10 +177,10 @@ def test_at_the_gate_a_job_is_recorded_under_the_account_and_named_keys_are_as_b
     service = Service(shiori_jane=JANE, shiori_banned={**JANE, 'state': 'banned'})
     client = gate(monkeypatch, service, {'alices-secret': 'alice'})
     get = lambda token=None: client.get('/stats', headers={'X-Access-Token': token} if token is not None else {})
-    assert (get('shiori_jane').status_code, get('shiori_jane').json()) == (200, {'key': 'acct:jane-id'})
-    # A named key is answered here: the account service hears nothing of it.
+    assert (get('shiori_jane').status_code, get('shiori_jane').json()) == (200, {'key': 'acct:jane-id', 'plan': 'tier1'})
+    # A named key is answered here: the account service hears nothing of it, and it has no plan.
     asked = list(service.asked)
-    assert (get('alices-secret').status_code, get('alices-secret').json()) == (200, {'key': 'alice'})
+    assert (get('alices-secret').status_code, get('alices-secret').json()) == (200, {'key': 'alice', 'plan': ''})
     assert [get().status_code, get('a-guess').status_code] == [401, 401]
     assert service.asked == asked
     assert (get('shiori_nobody').status_code, get('shiori_nobody').json()) == (401, {'detail': 'access token missing or wrong'})
@@ -192,7 +193,7 @@ def test_at_the_gate_a_job_is_recorded_under_the_account_and_named_keys_are_as_b
 def test_at_the_gate_account_keys_alone_still_ask_for_a_key(monkeypatch):
     client = gate(monkeypatch, Service(shiori_jane=JANE))
     assert client.get('/stats').status_code == 401
-    assert client.get('/stats', headers={'X-Access-Token': 'shiori_jane'}).json() == {'key': 'acct:jane-id'}
+    assert client.get('/stats', headers={'X-Access-Token': 'shiori_jane'}).json() == {'key': 'acct:jane-id', 'plan': 'tier1'}
 
 
 def test_with_account_keys_off_the_gate_is_as_it_was(monkeypatch):
@@ -208,3 +209,21 @@ def test_with_account_keys_off_the_gate_is_as_it_was(monkeypatch):
     assert client.get('/stats', headers={'X-Access-Token': 'shiori_jane'}).status_code == 401
     assert client.get('/stats', headers={'X-Access-Token': 'alices-secret'}).json() == {'key': 'alice'}
     assert service.asked == []
+
+
+def test_a_tier_1_account_may_queue_past_the_per_address_cap_but_not_past_the_server(monkeypatch):
+    ip = '203.0.113.7'
+    monkeypatch.setattr(edge, '_starts', {})
+    monkeypatch.setattr(gallery_jobs, 'live_jobs_for_ip', lambda _: edge.MAX_JOBS_PER_IP)
+    monkeypatch.setattr(gallery_jobs, 'live_job_count', lambda: edge.MAX_LIVE_JOBS - 1)
+    assert edge.check_admission(ip, 1, 'tier1') is None
+    # Every other plan, and a key that is no account's, is held to it as before.
+    for plan in ['', 'tier2', 'tier3']:
+        assert edge.check_admission(ip, 1, plan) == (429, 'you already have a translation running — wait for it to finish')
+    # The server's own cap and the hourly starts still hold a tier 1 account.
+    monkeypatch.setattr(gallery_jobs, 'live_job_count', lambda: edge.MAX_LIVE_JOBS)
+    assert edge.check_admission(ip, 1, 'tier1')[0] == 503
+    monkeypatch.setattr(gallery_jobs, 'live_job_count', lambda: 0)
+    for _ in range(edge.MAX_STARTS_PER_HOUR - 1):
+        assert edge.check_admission(ip, 1, 'tier1') is None
+    assert edge.check_admission(ip, 1, 'tier1') == (429, 'hourly translation limit reached — try again later')

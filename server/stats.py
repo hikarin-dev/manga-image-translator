@@ -44,13 +44,10 @@ def _mem_entry(chunks: list) -> dict:
                        for c in chunks]}
 
 
-def record_job(sj, cancelled: bool = False) -> None:
-    """Fold one finished (or cancelled) gallery job into the day counters and jobs.jsonl.
-    `sj` is a gallery_jobs._SchedJob — its tel_* fields are already summed across chunks."""
-    _roll()
-    wall = round(time.monotonic() - sj.submitted_at, 1)
-    entry = {
-        'ts': datetime.datetime.now().isoformat(timespec='seconds'),
+def _job_fields(sj) -> dict:
+    """What a finished job's record and an ongoing job's row share: who asked for what, and the
+    telemetry folded from the chunks finished so far. `sj` is a gallery_jobs._SchedJob."""
+    return {
         'token': (sj.job.token or '')[:8],
         'ip': getattr(sj, 'owner_ip', ''),
         'key': getattr(sj, 'owner_key', ''),      # access-key NAME, never the secret
@@ -59,11 +56,7 @@ def record_job(sj, cancelled: bool = False) -> None:
         'source_url': getattr(sj, 'source_url', ''),
         'pages': sj.total,
         'renderer': getattr(getattr(getattr(sj, 'config', None), 'render', None), 'renderer', None),
-        'emitted': sj.tel_emitted,
         'failed': len(set(sj.failed)),
-        'cancelled': bool(cancelled or sj.tel_cancelled),
-        'wall_s': wall,
-        'sec_per_page': round(wall / sj.total, 2) if sj.total else 0.0,
         'compute_s': round(sj.tel_wall, 1),
         'chunks': sj.chunks_done,
         'stages_s': {k: round(v, 1) for k, v in sj.tel_stages.items()},
@@ -76,6 +69,21 @@ def record_job(sj, cancelled: bool = False) -> None:
         'llm_out': sj.tel_llm_out,
         # Stage reuse per stage: how many pages restored it vs ran it.
         'reuse': getattr(sj, 'tel_reuse', {}),
+    }
+
+
+def record_job(sj, cancelled: bool = False) -> None:
+    """Fold one finished (or cancelled) gallery job into the day counters and jobs.jsonl.
+    `sj` is a gallery_jobs._SchedJob — its tel_* fields are already summed across chunks."""
+    _roll()
+    wall = round(time.monotonic() - sj.submitted_at, 1)
+    entry = {
+        'ts': datetime.datetime.now().isoformat(timespec='seconds'),
+        **_job_fields(sj),
+        'emitted': sj.tel_emitted,
+        'cancelled': bool(cancelled or sj.tel_cancelled),
+        'wall_s': wall,
+        'sec_per_page': round(wall / sj.total, 2) if sj.total else 0.0,
         'settings': sj.settings() if hasattr(sj, 'settings') else {},
         'pages_mp': getattr(sj, 'page_mp', {}),
         'first_page_s': getattr(sj, 'first_page_s', None),
@@ -131,6 +139,34 @@ def _redact(entry: dict) -> dict:
     return {k: v for k, v in entry.items() if k not in _PRIVILEGED_JOB_FIELDS}
 
 
+def _ongoing(full: bool) -> list[dict]:
+    """Jobs still in progress, oldest first: the finished record's fields as they stand now, plus
+    where each job is. Pages count as done when delivered, so progress moves page by page rather
+    than once per chunk."""
+    from server import gallery_jobs
+    now = time.monotonic()
+    out = []
+    for sj, state, position, holders in gallery_jobs.live_jobs():
+        wall = round(now - sj.submitted_at, 1)
+        done = len(sj.emitted)
+        entry = {
+            'ts': (datetime.datetime.now() - datetime.timedelta(seconds=wall)).isoformat(timespec='seconds'),
+            **_job_fields(sj),
+            'emitted': done,
+            'cancelled': False,
+            'wall_s': wall,
+            'sec_per_page': round(wall / done, 2) if done else 0.0,   # the rate so far
+            'live': True,
+            'state': state,
+            'queue': position,
+            # Aux nodes carry a name; the local worker does not. A chunk each on two of the local
+            # worker's slots is still one machine.
+            'nodes': list(dict.fromkeys(getattr(x, 'name', '') or 'local' for x in holders)),
+        }
+        out.append(entry if full else _redact(entry))
+    return out
+
+
 def snapshot(gpu: dict | None, full: bool = False) -> dict:
     """Assemble the /stats payload. Runs on the event loop (it reads scheduler state);
     the caller fetches `gpu` off-loop via gpu_snapshot() since nvidia-smi blocks.
@@ -155,4 +191,5 @@ def snapshot(gpu: dict | None, full: bool = False) -> dict:
         'today': today,
         'gpu': gpu,
         'recent_jobs': [dict(e) for e in _recent] if full else [_redact(e) for e in _recent],
+        'ongoing_jobs': _ongoing(full),
     }

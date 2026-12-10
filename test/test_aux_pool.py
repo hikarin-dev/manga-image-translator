@@ -12,6 +12,9 @@ Covered:
   * chunks really do run concurrently (the thing a second executor is worth nothing without).
   * an executor dying mid-chunk re-queues only the pages it never delivered, and a permanently
     broken executor fails the job instead of retrying forever.
+  * a node paused from the dashboard finishes its chunk, takes no more, and stays paused
+    across a reconnect; only a local caller can pause one.
+  * jobs in progress show on the dashboard with page-by-page progress.
 """
 import asyncio
 import json
@@ -86,13 +89,18 @@ class FakeExecutor:
 
 
 @pytest.fixture
-def pool():
+def pool(monkeypatch, tmp_path):
     """Reset the scheduler, queue and executor registry between tests.
 
     All three are module-level singletons holding asyncio primitives. A production process has
     exactly one event loop, but each test gets a fresh one from asyncio.run, and an Event binds
     itself to the first loop that touches it — so they have to be rebuilt or the second test to
-    run trips 'bound to a different event loop'."""
+    run trips 'bound to a different event loop'.
+
+    Every job a test finishes is recorded, so the record goes to a scratch file rather than
+    into the server's real job log."""
+    import server.stats as stats
+    monkeypatch.setattr(stats, 'JOBS_LOG', str(tmp_path / 'jobs.jsonl'))
     from server.myqueue import task_queue, running_galleries
     gj._sched.clear()
     gj._sched_order.clear()
@@ -639,30 +647,50 @@ def _client(ip=None):
     return c
 
 
+PING = 'Shiori translation server is running.\n'   # what the root says to an address not allowed
+
+
+def _shows_dashboard(c):
+    """Whether this client is given the dashboard, which is one page at two addresses. At the
+    root anyone else gets the open ping (a 200 too, so the status alone does not tell); at
+    /dashboard a 404."""
+    root, named = c.get('/'), c.get('/dashboard')
+    assert root.status_code == 200
+    shown = '<title>Shiori translation server — dashboard</title>' in root.text
+    assert shown or root.text == PING
+    assert named.status_code == (200 if shown else 404)
+    assert not shown or named.text == root.text
+    return shown
+
+
 def test_dashboard_always_available_locally(pool):
     c = _client()
-    assert c.get('/dashboard').status_code == 200
-    assert 'href="/dashboard/feedback"' in c.get('/dashboard').text
+    assert _shows_dashboard(c)
+    assert 'href="/dashboard/feedback"' in c.get('/').text
     assert c.get('/dashboard/feedback').status_code == 200
     assert c.get('/dashboard/data').status_code == 200
+    assert 'BASE_URI' in c.get('/local').text, "the translator's own page, moved off the root"
 
 
 def test_dashboard_hidden_from_unknown_addresses(pool, monkeypatch):
-    """A 404 rather than a 403: an unlisted caller should not learn the page exists."""
+    """The open ping at the root and a 404 rather than a 403 elsewhere: an unlisted caller should
+    not learn the page exists."""
     import server.edge as edge
     monkeypatch.setattr(edge, 'DASHBOARD_NETS', edge._parse_nets('203.0.113.7'))
     c = _client('198.51.100.42')
-    assert c.get('/dashboard').status_code == 404
+    assert not _shows_dashboard(c)
     assert c.get('/dashboard/data').status_code == 404
+    assert c.get('/local').status_code == 404
 
 
 def test_dashboard_reachable_from_an_allowlisted_address(pool, monkeypatch):
     import server.edge as edge
     monkeypatch.setattr(edge, 'DASHBOARD_NETS', edge._parse_nets('203.0.113.7, 198.51.100.0/24'))
-    assert _client('203.0.113.7').get('/dashboard').status_code == 200      # exact
-    assert 'href="/dashboard/feedback"' in _client('203.0.113.7').get('/dashboard').text
-    assert _client('198.51.100.42').get('/dashboard').status_code == 200    # inside the CIDR
-    assert _client('192.0.2.1').get('/dashboard').status_code == 404        # outside both
+    assert _shows_dashboard(_client('203.0.113.7'))          # exact
+    assert 'href="/dashboard/feedback"' in _client('203.0.113.7').get('/').text
+    assert _shows_dashboard(_client('198.51.100.42'))        # inside the CIDR
+    assert not _shows_dashboard(_client('192.0.2.1'))        # outside both
+    assert _client('203.0.113.7').get('/local').status_code == 404, 'local page stays local'
 
 
 def test_connected_aux_node_gets_dashboard_access(pool, monkeypatch):
@@ -673,18 +701,18 @@ def test_connected_aux_node_gets_dashboard_access(pool, monkeypatch):
     monkeypatch.setattr(aux_mod, 'JOIN_TOKEN', 'sekrit')
     monkeypatch.setattr(aux_mod, 'code_version', lambda: 'v1')
 
-    assert _client('203.0.113.55').get('/dashboard').status_code == 404, 'no node yet'
+    assert not _shows_dashboard(_client('203.0.113.55')), 'no node yet'
 
     node = aux_mod.AuxInstance(_FakeWS([]), 'friend', 'v1', {}, ip='203.0.113.55')
     executor_instances.register(node)
     assert aux_mod.connected_ips() == {'203.0.113.55'}
-    assert _client('203.0.113.55').get('/dashboard').status_code == 200, 'node connected'
-    assert '/dashboard/feedback' not in _client('203.0.113.55').get('/dashboard').text
+    assert _shows_dashboard(_client('203.0.113.55')), 'node connected'
+    assert '/dashboard/feedback' not in _client('203.0.113.55').get('/').text
     assert _client('203.0.113.55').get('/dashboard/feedback/list').status_code == 404
-    assert _client('203.0.113.56').get('/dashboard').status_code == 404, 'a neighbour is not'
+    assert not _shows_dashboard(_client('203.0.113.56')), 'a neighbour is not'
 
     executor_instances.unregister(node)
-    assert _client('203.0.113.55').get('/dashboard').status_code == 404, 'access lapses on leave'
+    assert not _shows_dashboard(_client('203.0.113.55')), 'access lapses on leave'
 
 
 def test_join_records_the_forwarded_address(pool, monkeypatch):
@@ -877,3 +905,180 @@ def test_cancel_is_token_scoped(pool):
 
     sent = asyncio.run(scenario())
     assert sent == [{'type': 'cancel', 'chunk': 2}], f'only job-b should be cancelled, got {sent}'
+
+
+# ── pausing a node ───────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def no_pauses(monkeypatch):
+    monkeypatch.setattr(aux_mod, '_paused', set())
+
+
+def _node(name='friend', ip=''):
+    return aux_mod.AuxInstance(_FakeWS([]), name, 'v1', {}, ip=ip)
+
+
+def test_a_paused_node_is_offered_no_work(pool, no_pauses):
+    local = FakeExecutor('local', priority=100)
+    node = _node()
+    pool.register(local)
+    pool.register(node)
+
+    assert aux_mod.set_paused(node.aux_id, True)
+    assert pool.capacity(gallery=True) == 1, 'a paused node is not capacity'
+    assert asyncio.run(pool.find_executor(gallery=True)) is local
+    local.busy = False
+
+    assert aux_mod.set_paused(node.aux_id, False)
+    assert asyncio.run(pool.find_executor(gallery=True)) is node, 'resumed, it is preferred again'
+
+
+def test_a_pause_outlasts_a_reconnect(pool, no_pauses):
+    """A node redials on its own after a dropped socket; the pause must still hold when it does."""
+    node = _node()
+    pool.register(node)
+    aux_mod.set_paused(node.aux_id, True)
+    pool.unregister(node)                              # the socket drops
+    again = _node()                                    # the same machine redials: a new id
+    pool.register(again)
+    assert again.aux_id != node.aux_id and again.paused
+    assert pool.capacity(gallery=True) == 0
+
+
+def test_pausing_every_node_hands_lazy_work_to_the_reserve(pool, no_pauses):
+    local = FakeExecutor('local', priority=100)
+    local.reserve = True
+    node = _node()
+    pool.register(local)
+    pool.register(node)
+    aux_mod.set_paused(node.aux_id, True)
+    assert asyncio.run(pool.find_executor(gallery=True)) is local
+
+
+def test_a_paused_node_finishes_its_chunk_and_takes_no_more(pool):
+    """Pausing drains rather than aborts: the chunk the node holds is delivered, and the rest of
+    the gallery goes elsewhere even when the paused node is the first to come free."""
+    remote = FakeExecutor('aux', priority=10)
+    local = FakeExecutor('local', priority=100)
+    pool.register(local)
+    pool.register(remote)
+
+    async def scenario():
+        remote.gate, local.gate = asyncio.Event(), asyncio.Event()
+        job = _submit(pages=48, batch_size=8)
+        while len(remote.chunks) + len(local.chunks) < 2:
+            await asyncio.sleep(0.01)
+        remote.paused = True             # what AuxInstance.paused reports once it is paused
+        remote.gate.set()
+        while remote.concurrent:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.2)         # the scheduler would hand the next chunk out now
+        local.gate.set()
+        assert await _drain(job) is not None
+        return job
+
+    job = asyncio.run(scenario())
+    assert job.status == 'done' and job.emitted == 48
+    assert remote.chunks == [16], f'a paused node must take no new chunk, got {remote.chunks}'
+    assert sum(local.chunks) == 32
+
+
+def test_pause_endpoint_is_local_only(pool, no_pauses, monkeypatch):
+    import server.edge as edge
+    monkeypatch.setattr(edge, 'DASHBOARD_NETS', edge._parse_nets('203.0.113.7'))
+    node = _node(ip='203.0.113.55')
+    executor_instances.register(node)
+    url = f'/aux/nodes/{node.aux_id}/pause'
+
+    # An allowlisted viewer, and the node's own operator, may watch the pool but not steer it.
+    assert _client('203.0.113.7').post(url, json={'paused': True}).status_code == 404
+    assert _client('203.0.113.55').post(url, json={'paused': True}).status_code == 404
+    # Bodies a cross-site page can send without a preflight are refused.
+    assert _client().post(url, data={'paused': 'true'}).status_code == 422
+    assert _client().post(url, content=b'{"paused": true}',
+                          headers={'content-type': 'text/plain'}).status_code == 422
+    assert not node.paused
+
+    r = _client().post(url, json={'paused': True})
+    assert r.status_code == 200 and node.paused
+    assert [e['paused'] for e in r.json()['executors']] == [True]
+    assert _client().get('/dashboard/data').json()['executors'][0]['paused'] is True
+
+    assert _client().post(url, json={'paused': False}).status_code == 200 and not node.paused
+    assert _client().post('/aux/nodes/aux-999999/pause', json={'paused': True}).status_code == 404
+
+
+# ── ongoing jobs on the dashboard ────────────────────────────────────────────────────────
+
+class HalfwayExecutor(FakeExecutor):
+    """Delivers the first `first` pages of a chunk, then holds until `release` is set."""
+
+    def __init__(self, name, first, **kw):
+        super().__init__(name, **kw)
+        self.first = first
+        self.release = None
+
+    async def sent_gallery_stream(self, images, config, sender, batch_size=0, job_token=""):
+        self.chunks.append(len(images))
+        for i in range(len(images)):
+            if i == self.first:
+                await self.release.wait()
+            sender(5, _page_frame(i, job_token))
+            await asyncio.sleep(0)
+        sender(0, _summary())
+
+
+def test_an_ongoing_job_shows_live_progress(pool):
+    """A job appears while it runs, with pages counted as they are delivered rather than when
+    its chunk ends, and moves to the finished list when it is done."""
+    import server.stats as stats
+    node = HalfwayExecutor('friend', first=5, priority=10)
+    pool.register(node)
+
+    async def scenario():
+        node.release = asyncio.Event()
+        job = _submit(pages=12, batch_size=4, token='live-tok')
+        while len(gj._sched['live-tok'].emitted) < 5:
+            await asyncio.sleep(0.01)
+        gj._sched['live-tok'].submitted_at -= 10.0     # as if it had been running for 10s
+        during = stats.snapshot(None, full=True)['ongoing_jobs']
+        reduced = stats.snapshot(None, full=False)['ongoing_jobs']
+        node.release.set()
+        await _drain(job)
+        return during, reduced, stats.snapshot(None, full=True)
+
+    during, reduced, after = asyncio.run(scenario())
+    assert len(during) == 1
+    j = during[0]
+    assert j['live'] is True and j['state'] == 'running'
+    assert (j['emitted'], j['pages']) == (5, 12)
+    assert j['nodes'] == ['friend'] and j['token'] == 'live-tok'
+    assert j['wall_s'] >= 10 and 2.0 <= j['sec_per_page'] < 2.2, 'the rate so far is per delivered page'
+    for field in ('ip', 'token', 'source_url', 'stages_s', 'waits_s', 'llm_cost_usd'):
+        assert field not in reduced[0], f'{field} must be withheld from a remote caller'
+    assert reduced[0]['emitted'] == 5
+    assert after['ongoing_jobs'] == []
+    assert after['recent_jobs'][-1]['token'] == 'live-tok'
+
+
+def test_a_job_beyond_the_served_clients_shows_its_place_in_line(pool, monkeypatch):
+    import server.stats as stats
+    monkeypatch.setattr(gj, 'ACTIVE_CLIENTS', 1)
+    node = FakeExecutor('friend', priority=10)
+    pool.register(node)
+
+    async def scenario():
+        node.gate = asyncio.Event()
+        first = _submit(pages=8, batch_size=8, token='first')
+        second = _submit(pages=8, batch_size=8, token='second')
+        while not node.chunks:
+            await asyncio.sleep(0.01)
+        rows = {j['token']: j for j in stats.snapshot(None, full=True)['ongoing_jobs']}
+        node.gate.set()
+        await _drain(first)
+        await _drain(second)
+        return rows
+
+    rows = asyncio.run(scenario())
+    assert rows['first']['state'] == 'running'
+    assert rows['second']['state'] == 'waiting' and rows['second']['queue'] == 1

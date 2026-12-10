@@ -127,11 +127,13 @@ def save_archive(data, root=None):
         if not page.get(field):
             missing.add(field)
     pipeline = manifest.get('pipeline')
-    if pipeline is not None:
-        regions = pipeline.get('regions') if isinstance(pipeline, dict) else None
+    regions = pipeline.get('regions') if isinstance(pipeline, dict) else None
+    if regions is not None:
         if not isinstance(regions, list) or any(not isinstance(i, int) or not 0 <= i < len(regions) for i in ids):
             raise ValueError('Feedback page does not match its pipeline data')
     else:
+        # No pipeline data, or only the name of the translation that made the page (one translated
+        # with snapshots off keeps no steps): the report stands without it.
         missing.add('pipeline')
     manifest['missing'] = sorted(missing)
     manifest['fidelity'] = 'incomplete' if missing else 'complete'
