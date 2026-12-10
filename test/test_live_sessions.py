@@ -11,6 +11,7 @@ Covered:
   * keys: a retried add translates nothing twice; a failed page's key adds it again.
   * the page cap and the waiting cap (external only), the cursor freeing collected frames.
   * close and the idle limit cancel the running sub-job.
+  * over HTTP: one start per session, another key's session does not exist, upload checks.
 """
 import asyncio
 import json
@@ -327,3 +328,92 @@ def test_only_the_owner_finds_a_session(ex):
     assert ls.find(s.id, 'key:b') is None
     assert ls.find('nope', 'key:a') is None
 
+
+# ── over HTTP ────────────────────────────────────────────────────────────────────────────
+
+def _app():
+    """The routes behind a stand-in for the edge: x-ip makes a request external from that
+    address, x-key is the key it authenticated with."""
+    from fastapi import FastAPI
+    from server.live_routes import make_router
+
+    app = FastAPI()
+    app.include_router(make_router(lambda raw: CONF))
+
+    async def identity(scope, receive, send):
+        if scope['type'] == 'http':
+            h = {k.decode().lower(): v.decode() for k, v in scope['headers']}
+            scope.setdefault('state', {}).update(
+                external='x-ip' in h, client_ip=h.get('x-ip', '127.0.0.1'), key=h.get('x-key', 'local'))
+        await app(scope, receive, send)
+    return identity
+
+
+def _poll_until(c, headers, session, cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        r = c.post('/translate/live/poll', data={'session': session, 'since': 0}, headers=headers)
+        assert r.status_code == 200
+        meta, frames = _frames(r.content)
+        if cond(meta) or time.monotonic() > deadline:
+            return meta, frames
+        time.sleep(0.02)
+
+
+def test_http_session_round_trip(ex):
+    from fastapi.testclient import TestClient
+    h = {'x-ip': '203.0.113.9', 'x-key': 'alice'}
+    with TestClient(_app()) as c:
+        r = c.post('/translate/live/open', data={'config': '{}', 'capture': 'false'}, headers=h)
+        assert r.status_code == 200
+        body = r.json()
+        sid = body['session']
+        assert body['limits'] == {'pages': ls.MAX_PAGES, 'waiting': ls.MAX_WAITING,
+                                  'max_page_bytes': edge.MAX_PAGE_BYTES, 'idle_s': ls.IDLE_S}
+        files = [('image', ('a.png', PNG + b'0', 'image/png')), ('image', ('b.png', PNG + b'1', 'image/png'))]
+        r = c.post('/translate/live/add', data={'session': sid, 'key': ['k0', 'k1']}, files=files, headers=h)
+        assert r.json() == {'indexes': [0, 1], 'pages': 2}
+        r = c.post('/translate/live/add', data={'session': sid},
+                   files=[('image', ('c.png', PNG + b'2', 'image/png'))], headers=h)
+        assert r.json() == {'indexes': [2], 'pages': 3}
+        meta, frames = _poll_until(c, h, sid, lambda m: m['done'] == 3)
+        assert {(i, p) for st, t, i, p in frames if st == 5} == {(0, PNG + b'0'), (1, PNG + b'1'), (2, PNG + b'2')}
+        assert len(edge._starts['203.0.113.9']) == 1, 'a session is one start, however many adds'
+        assert c.post('/translate/live/close', data={'session': sid}, headers=h).json() == {'closed': True}
+        assert c.post('/translate/live/poll', data={'session': sid}, headers=h).status_code == 404
+
+
+def test_http_another_key_finds_no_session(ex):
+    from fastapi.testclient import TestClient
+    alice = {'x-ip': '203.0.113.9', 'x-key': 'alice'}
+    bob = {'x-ip': '203.0.113.9', 'x-key': 'bob'}
+    with TestClient(_app()) as c:
+        sid = c.post('/translate/live/open', data={}, headers=alice).json()['session']
+        files = [('image', ('a.png', PNG, 'image/png'))]
+        assert c.post('/translate/live/add', data={'session': sid}, files=files, headers=bob).status_code == 404
+        assert c.post('/translate/live/poll', data={'session': sid}, headers=bob).status_code == 404
+        assert c.post('/translate/live/close', data={'session': sid}, headers=bob).status_code == 404
+        assert c.post('/translate/live/poll', data={'session': sid}, headers=alice).status_code == 200
+
+
+def test_http_uploads_are_checked_for_external_callers(ex):
+    from fastapi.testclient import TestClient
+    h = {'x-ip': '203.0.113.9', 'x-key': 'alice'}
+    with TestClient(_app()) as c:
+        sid = c.post('/translate/live/open', data={}, headers=h).json()['session']
+        r = c.post('/translate/live/add', data={'session': sid},
+                   files=[('image', ('a.txt', b'not an image', 'text/plain'))], headers=h)
+        assert r.status_code == 413 and 'not a supported image' in r.json()['detail']
+        r = c.post('/translate/live/add', data={'session': sid, 'key': ['k0', 'k1']},
+                   files=[('image', ('a.png', PNG, 'image/png'))], headers=h)
+        assert r.status_code == 400
+
+
+def test_http_open_is_refused_past_the_hourly_start_limit(ex, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(edge, 'MAX_STARTS_PER_HOUR', 2)
+    monkeypatch.setattr(edge, 'MAX_JOBS_PER_IP', 10)
+    h = {'x-ip': '203.0.113.9', 'x-key': 'alice'}
+    with TestClient(_app()) as c:
+        codes = [c.post('/translate/live/open', data={}, headers=h).status_code for _ in range(3)]
+    assert codes == [200, 200, 429]
