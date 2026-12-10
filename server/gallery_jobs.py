@@ -144,6 +144,9 @@ class GalleryJob:
         meta = json.dumps({
             "cursor": cursor, "status": self.status, "state": self.last_state,
             "done": self.emitted, "total": self.total,
+            # Pages uploaded so far: under the total while a job started on its first pages
+            # is still taking the rest.
+            "arrived": getattr(self.task, 'arrived', self.total),
             "pre": self.pre, "tlStarted": self.tl_started, "tlDone": self.tl_done,
             "batches": self.batches, "queue": self.queue, "dispatched": self.dispatched,
         }, separators=(',', ':')).encode('utf-8')
@@ -168,9 +171,10 @@ _reaper_started = False
 
 # ── multi-part uploads ───────────────────────────────────────────────────────────────────
 # Cloudflare's free tier caps a request body at ~100MB, so the app uploads a big gallery as
-# several /translate/gallery/start requests sharing one job token (part k of n). Parts
-# buffer here and the job is created only when the last one lands; an upload that never
-# completes is reaped after UPLOAD_TTL_S.
+# several /translate/gallery/start requests sharing one job token (part k of n). A client
+# that says where each part's pages sit gets its job started on the first part (add_pages
+# takes the rest); from one that doesn't, parts buffer here and the job is created only when
+# the last one lands. An upload that never completes is reaped after UPLOAD_TTL_S.
 UPLOAD_TTL_S = 300.0
 MAX_PENDING_UPLOADS = 6
 MAX_UPLOAD_BUFFER_BYTES = 1024 * 1024 * 1024   # all pending parts together
@@ -268,6 +272,12 @@ async def _reap_loop() -> None:
                 ref = job.done_at or job.last_poll
                 if (now - ref) > DONE_RETENTION_S:
                     _jobs.pop(token, None)
+        # A running job whose remaining pages stopped arriving (its client still polls, or the
+        # no-poll reaper above would have had it).
+        for token, sj in list(_sched.items()):
+            if sj.uploading and not sj.cancelled and sj.job.status == 'running' and (now - sj.last_part) > UPLOAD_TTL_S:
+                _fail(sj, f'the upload stopped at {sj.arrived} of {sj.total} pages')
+                _sched_event.set()
         for token, up in list(_uploads.items()):
             if (now - up.created) > UPLOAD_TTL_S:
                 _uploads.pop(token, None)
@@ -316,8 +326,8 @@ MAX_CHUNK_STALLS = 3
 _UNCHUNKABLE_TRANSLATORS = ('chatgpt', 'chatgpt_2stage')
 
 
-def _megapixels(images) -> dict:
-    """Median and largest page size in MP, read from the image headers only."""
+def _page_sizes(images) -> list:
+    """Each page's size in MP, read from the image headers only."""
     import io
     from PIL import Image
     sizes = []
@@ -328,9 +338,14 @@ def _megapixels(images) -> dict:
                 sizes.append(w * h / 1e6)
             except Exception:
                 pass
+    return sizes
+
+
+def _megapixels(sizes) -> dict:
+    """Median and largest of a job's page sizes."""
     if not sizes:
         return {}
-    sizes.sort()
+    sizes = sorted(sizes)
     return {'median': round(sizes[len(sizes) // 2], 2), 'max': round(sizes[-1], 2)}
 
 
@@ -365,6 +380,12 @@ class _SchedJob:
         self.batch_size = int(batch_size) if batch_size else 0
         self.transform = transform
         self.total = len(images)
+        # A job started on the first part of its upload holds None for the pages still to come
+        # (add_pages). `arrived` counts the pages in from the start without a gap: a chunk is
+        # cut only from those, so its pages are the same ones a whole upload would have given it.
+        self.have = [img is not None for img in images]
+        self.arrived = self._arrived()
+        self.last_part = time.monotonic()
         self.next_page = 0
         self.failed: list[int] = []
         self.cancelled = False
@@ -407,7 +428,8 @@ class _SchedJob:
         self.benchmark_chunks: list[dict] = []
         # Submit → first delivered page: the responsiveness a waiting client actually sees.
         self.first_page_s: float | None = None
-        self.page_mp = _megapixels(images)
+        self.page_sizes = _page_sizes(images)
+        self.page_mp = _megapixels(self.page_sizes)
 
     def settings(self) -> dict:
         """What decides this job's cost, so logged jobs can be compared like for like."""
@@ -510,14 +532,30 @@ class _SchedJob:
             f'  queue_wait(s): {waits}\n'
             f'  {gpu} | {vram} | {cpu}')
 
+    def _arrived(self) -> int:
+        n = 0
+        while n < self.total and self.have[n]:
+            n += 1
+        return n
+
+    @property
+    def uploading(self) -> bool:
+        return self.arrived < self.total
+
     @property
     def has_work(self) -> bool:
-        """Pages still to hand out — either a dropped range to redo or fresh pages."""
-        return bool(self.retry) or self.next_page < self.total
+        """Pages it can hand out now: a dropped range to redo, or a fresh chunk whose pages
+        are all in. The largest chunk it could be asked for must have arrived, so chunks start
+        and end where they would for a job uploaded whole."""
+        if self.retry:
+            return True
+        if self.next_page >= self.total:
+            return False
+        return self.arrived >= self.next_page + max(self.chunk_size(True), self.chunk_size(False))
 
     @property
     def complete(self) -> bool:
-        return not self.has_work and not self.inflight
+        return not self.retry and self.next_page >= self.total and not self.inflight
 
     def take_range(self, solo: bool, split: int = 1) -> tuple[int, int]:
         """Claim the next page range to dispatch. Dropped ranges go first so a failed chunk is
@@ -630,6 +668,36 @@ def submit(job: GalleryJob, req, images, config, batch_size, transform, source_u
         _sched_started = True
         asyncio.create_task(_sched_loop())
     _sched_event.set()
+
+
+def add_pages(token: str, first: int, images: list, pages: list = None) -> bool:
+    """Give a running job more of its pages: the next part of an upload the job was started on
+    (its place among the job's pages is `first`). A page that is already in is left alone, so a
+    part sent twice changes nothing. False when the job no longer runs."""
+    sj = _sched.get(token)
+    if sj is None or sj.cancelled or sj.job.status != 'running':
+        return False
+    if first < 0 or first + len(images) > sj.total:
+        raise ValueError('pages outside the job')
+    new = []
+    for k, img in enumerate(images):
+        i = first + k
+        if sj.have[i]:
+            continue
+        sj.images[i] = img
+        sj.have[i] = True
+        new.append(img)
+        if pages and pages[k]:
+            if sj.pages is None:
+                sj.pages = [None] * sj.total
+            sj.pages[i] = pages[k]
+    sj.arrived = sj._arrived()
+    sj.page_sizes += _page_sizes(new)
+    sj.page_mp = _megapixels(sj.page_sizes)
+    # A part landing shows the client is there, like a poll does.
+    sj.last_part = sj.job.last_poll = time.monotonic()
+    _sched_event.set()
+    return True
 
 
 def cancel(token: str) -> bool:

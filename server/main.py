@@ -275,8 +275,8 @@ async def stream_image_form_web(req: Request, image: UploadFile = File(...), con
     conf._web_frontend_optimized = True
     return await while_streaming(req, transform_to_image, conf, img)
 
-@app.post("/translate/gallery/start", tags=["api", "form", "batch"], response_description="Create a server-owned gallery job and return immediately with its token; collect results via /translate/gallery/poll. A big gallery may arrive as several requests sharing one token (part k of n) — the job starts when the last part lands. Optional `stage` files (one per image, empty for none) carry a page's earlier pipeline data and the stage to run from (see manga_translator.page_data); `builds` is the signature of the stage builds the client planned against (409 when this server's differ); `context` gives a context-aware translator the pages before the first image, [{src, tr}] oldest first; `capture` false returns no pipeline data (no status-9 frames).")
-async def start_gallery(req: Request, image: list[UploadFile] = File(...), stage: list[UploadFile] = File(None), config: str = Form("{}"), batch_size: int = Form(0), job_token: str = Form(""), part: int = Form(0), parts: int = Form(1), source_url: str = Form(""), builds: str = Form(""), context: str = Form(""), capture: bool = Form(True)) -> dict:
+@app.post("/translate/gallery/start", tags=["api", "form", "batch"], response_description="Create a server-owned gallery job and return immediately with its token; collect results via /translate/gallery/poll. A big gallery may arrive as several requests sharing one token (part k of n) — the job starts when the last part lands, or on the first part when each part says where its pages sit (`first`, the place of its first page among the job's `total`): the job then runs the pages it has while the rest arrive. Optional `stage` files (one per image, empty for none) carry a page's earlier pipeline data and the stage to run from (see manga_translator.page_data); `builds` is the signature of the stage builds the client planned against (409 when this server's differ); `context` gives a context-aware translator the pages before the first image, [{src, tr}] oldest first; `capture` false returns no pipeline data (no status-9 frames).")
+async def start_gallery(req: Request, image: list[UploadFile] = File(...), stage: list[UploadFile] = File(None), config: str = Form("{}"), batch_size: int = Form(0), job_token: str = Form(""), part: int = Form(0), parts: int = Form(1), source_url: str = Form(""), builds: str = Form(""), context: str = Form(""), capture: bool = Form(True), first: int = Form(-1), total: int = Form(0)) -> dict:
     req.state.benchmark = req.url.path == '/benchmark/gallery/start'
     images = [await f.read() for f in image]
     external = bool(getattr(req.state, "external", False))
@@ -304,7 +304,22 @@ async def start_gallery(req: Request, image: list[UploadFile] = File(...), stage
         prior = context_pages(context) if context else None
     except ValueError as exc:
         raise HTTPException(400, detail=f'invalid context: {exc}')
-    if parts > 1:
+    if parts > 1 and total > 0 and first >= 0:
+        # The job starts on its first part and is handed the rest as they land.
+        if not (job_token and parts <= 200 and 0 <= part < parts and first + len(images) <= total):
+            raise HTTPException(400, detail="bad part/parts")
+        if external and total > edge.MAX_PAGES_PER_JOB:
+            raise HTTPException(413, detail=f"too many pages (max {edge.MAX_PAGES_PER_JOB} per translation)")
+        if gallery_jobs.get(job_token) is not None:
+            gallery_jobs.add_pages(job_token, first, images, page_data)
+            return {"token": job_token, "started": True, "existing": True}
+        if first != 0:
+            # Its job is gone (a restart, or it was given up on): the pages before these never come.
+            raise HTTPException(409, detail='the translation server lost this upload — try again')
+        images = images + [None] * (total - len(images))
+        if page_data:
+            page_data = page_data + [None] * (total - len(page_data))
+    elif parts > 1:
         if not (job_token and 1 < parts <= 200 and 0 <= part < parts):
             raise HTTPException(400, detail="bad part/parts")
         status, assembled, page_data = gallery_jobs.add_upload_part(
