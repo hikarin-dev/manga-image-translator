@@ -191,6 +191,7 @@ MODULES = {
     'translate': ('manga_translator.translators.common',),
     'mask': ('manga_translator.mask_refinement',),
     'bubbles': ('manga_translator.rendering.bubble_seg',),
+    'render': ('manga_translator.source_text',),                # the Study payload's originals
 }
 # Pipeline code that runs but cannot change what any stage produces: 'module' or 'module:qualname'
 # (a qualname covers what is nested in it). test_stage_coverage.py fails on any function a gallery

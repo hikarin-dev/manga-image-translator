@@ -51,6 +51,7 @@ from .rendering.shiori_render import dispatch_shiori_render, dispatch_shiori_ren
 from .rendering.bubble_seg import detect_bubbles
 from . import stages as stage_model
 from . import koharu_page
+from . import source_text
 from .page_reuse import PageRun
 from .utils.executors import run_cpu, run_proc, submit_gpu, prewarm_proc_pool, trim_memory
 # The idle unload's release (MangaTranslator._release_memory) uses trim_memory's steps, imported here
@@ -1769,14 +1770,6 @@ class MangaTranslator:
                     hints['fontSize'] = fs
             except Exception:
                 pass
-            try:
-                # The ORIGINAL text's detected size (pre-render), for typesetting the source
-                # as DOM text at its own scale rather than the translation's.
-                sfs = int(getattr(r, 'font_size', 0) or 0)
-                if sfs > 0:
-                    hints['srcFontSize'] = sfs
-            except Exception:
-                pass
             if _is_m2e:
                 # manga2eng renders in comic caps; Shiori hybrid retains Shiori's wording.
                 hints['caps'] = True
@@ -1857,18 +1850,16 @@ class MangaTranslator:
             bx2 = min(W, bx2 + 6); by2 = min(H, by2 + 6)
             if bx2 <= bx1 or by2 <= by1:
                 bx1, by1, bx2, by2 = dx1, dy1, dx2, dy2
-            src_lines = []
-            try:
-                for line in (getattr(r, 'texts', None) or []):
-                    line = str(line)
-                    if line.strip():
-                        src_lines.append(line)
-            except Exception:
-                src_lines = []
+            # The original as text over the page: its lines, and the size they are set at
+            # (the source's own scale, not the translation's).
+            src_size, src_lines = source_text.shown(r, W, H)
             src = '\n'.join(src_lines) if src_lines else (getattr(r, 'text', '') or '')
+            style = _style_hints(r)
+            if src_size >= 1:
+                style['srcFontSize'] = int(round(src_size))
             info = {
                 'det': (dx1, dy1, dx2, dy2), 'rbox': (bx1, by1, bx2, by2),
-                'tr': tr, 'src': src, 'style': _style_hints(r),
+                'tr': tr, 'src': src, 'style': style,
                 'id': getattr(r, '_region_id', None),
                 'line_ids': getattr(r, '_line_ids', []), 'raw_tr': r.translation,
             }

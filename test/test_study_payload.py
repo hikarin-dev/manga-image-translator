@@ -73,6 +73,19 @@ def test_hybrid_study_payload_preserves_paint_without_manga2eng_caps(translator)
     assert not style.get('caps')
 
 
+def test_the_original_is_sized_by_its_lines_and_stays_on_the_page(translator):
+    """The line is 170 by 100, so its glyphs are about 77 across, whatever size the region was
+    given; and its eight narrow glyphs, four ems, can't be set larger than the line is long."""
+    config, ctx = context()
+    ctx.img_rendered = ctx.img_inpainted.copy()
+    ctx.text_regions[0].font_size = 400
+    payload = asyncio.run(translator._build_bubble_overlays(ctx, config, mode='text_only'))
+    bubble = payload['bubbles'][0]
+    assert bubble['src'] == 'original'
+    assert bubble['style']['srcFontSize'] == 47                      # 1.1 * 170 / 4 ems
+    assert bubble['style']['fontSize'] == 400                        # the translation's size is not this one
+
+
 def test_study_bubbles_carry_record_ids(translator):
     """Feedback identifies regions and lines by their index in the page's pipeline data;
     region 0 is a real id."""
