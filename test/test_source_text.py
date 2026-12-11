@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from manga_translator.source_text import EM_OF_LINE, PITCH, ROOM, RUBY_PITCH, shown
+from manga_translator.source_text import EM_OF_LINE, MEASURE_OF_EM, PITCH, ROOM, RUBY_PITCH, shown
 
 PAGE = (1280, 1800)
 
@@ -26,16 +26,21 @@ def _whole(text, box, measured, vertical=True):
     return SimpleNamespace(text=text, xyxy=box, measured=measured, source_direction='v' if vertical else 'h')
 
 
-def test_a_measure_within_its_lines_stands():
-    size, lines = shown(_lined(['あいうえお', 'かきくけこ'], measured=23.0), *PAGE)
-    assert size == 23.0 and lines == ['あいうえお', 'かきくけこ']
+@pytest.mark.parametrize('measured', [0.0, 23.0, 96.0])
+def test_a_text_read_by_lines_is_sized_by_them(measured):
+    """Whatever upstream measured its glyphs at (their ink; several lines taken for one where
+    their edges meet: three columns 30 wide measured as one 96 across), the lines' thickness
+    says the size, so that a text stands as large on either detector."""
+    size, lines = shown(_lined(['あいうえお', 'かきくけこ', 'さしすせそ'], measured=measured), *PAGE)
+    assert size == pytest.approx(EM_OF_LINE * 30) and lines == ['あいうえお', 'かきくけこ', 'さしすせそ']
 
 
-def test_a_measure_broader_than_its_lines_is_taken_from_them():
-    """Upstream takes several lines for one where their edges meet: three columns 30 wide
-    measured as one 96 across."""
-    size, _ = shown(_lined(['あいうえお', 'かきくけこ', 'さしすせそ'], measured=96.0), *PAGE)
-    assert size == pytest.approx(EM_OF_LINE * 30)
+def test_an_original_stands_as_large_as_its_lettering():
+    """The owner, 2026-12-11: originals stood at 80 to 90% of the scan's lettering. Five glyphs
+    set solid at 30 have ink about 146 long; the detector's line around them is about 32 thick
+    and a little longer than the ink."""
+    size, _ = shown(_lined(['あいうえお', 'かきくけこ'], thick=32, length=152), *PAGE)
+    assert 0.95 * 30 <= size <= 1.05 * 30
 
 
 def test_lines_without_a_measure_give_the_size():
@@ -55,13 +60,27 @@ def test_a_lines_glyphs_are_no_longer_than_the_line():
 
 def test_one_line_read_too_long_does_not_shrink_the_rest():
     texts = ['あいうえおかきくけ'] * 4 + ['あ' * 40]
-    size, _ = shown(_lined(texts, measured=23.0), *PAGE)
-    assert size == 23.0
+    size, _ = shown(_lined(texts), *PAGE)
+    assert size == pytest.approx(EM_OF_LINE * 30)
+
+
+def test_dots_and_marks_are_counted_as_the_reader_sets_them():
+    """Down the page the reader sets a run of dots a third of an em each and a run of ! and ?
+    in one em: nine glyphs read from a column 130 long are five ems of it, and the text keeps
+    its lettering's size. Across the page they are set a glyph each, and it is made to fit."""
+    region = _lined(['やば．．．い．．．'], thick=32, length=130)
+    assert shown(region, *PAGE)[0] == pytest.approx(EM_OF_LINE * 32)
+    marks = _lined(['バレた！！！', 'なに！？'], thick=32, length=128)
+    assert shown(marks, *PAGE)[0] == pytest.approx(EM_OF_LINE * 32)
+    region.source_direction = 'h'
+    region.lines = [[[100, 100], [230, 100], [230, 132], [100, 132]]]
+    assert shown(region, *PAGE)[0] == pytest.approx(ROOM * 130 / 9)
 
 
 def test_a_text_read_whole_that_fits_its_box_is_left_alone():
+    """Upstream's measure is of the glyphs' ink: the size is their em."""
     size, lines = shown(_whole('あいうえお', [600, 100, 630, 240], 26.0), *PAGE)
-    assert size == 26.0 and lines == ['あいうえお']
+    assert size == pytest.approx(26.0 / MEASURE_OF_EM) and lines == ['あいうえお']
 
 
 def test_a_text_read_whole_is_broken_to_fill_its_box():
@@ -70,7 +89,7 @@ def test_a_text_read_whole_is_broken_to_fill_its_box():
     box = [600, 100, 700, 400]
     size, lines = shown(_whole('あ' * 30, box, 28.0), *PAGE)
     assert len(lines) == 3 and [len(line) for line in lines] == [10, 10, 10]
-    assert size <= 28.0
+    assert size <= 28.0 / MEASURE_OF_EM
     assert max(len(line) for line in lines) * size <= ROOM * 300
     assert (len(lines) - 1) * PITCH * size + size <= ROOM * 100
 
@@ -79,7 +98,7 @@ def test_a_size_measured_across_the_whole_box_comes_down_to_what_fits():
     """Three columns measured as one glyph 96 across: twelve glyphs can't stand in a box
     100 by 300 at that size."""
     size, lines = shown(_whole('あ' * 12, [600, 100, 700, 400], 96.0), *PAGE)
-    assert size < 50 and max(len(line) for line in lines) * size <= ROOM * 300
+    assert size < 60 and max(len(line) for line in lines) * size <= ROOM * 300
     assert (len(lines) - 1) * PITCH * size + size <= ROOM * 100
 
 
@@ -109,7 +128,7 @@ def test_narrow_glyphs_count_for_half():
     size, lines = shown(region, *PAGE)
     assert size == pytest.approx(EM_OF_LINE * 30) and lines == ['ABCD EFGH']
     size, lines = shown(_whole('ABCDEFGH', [100, 100, 200, 130], 24.0, vertical=False), *PAGE)
-    assert size == 24.0 and lines == ['ABCDEFGH']
+    assert size == pytest.approx(24.0 / MEASURE_OF_EM) and lines == ['ABCDEFGH']
 
 
 def test_a_blank_text_shows_nothing():
