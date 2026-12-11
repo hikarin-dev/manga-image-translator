@@ -417,3 +417,52 @@ def test_http_open_is_refused_past_the_hourly_start_limit(ex, monkeypatch):
     with TestClient(_app()) as c:
         codes = [c.post('/translate/live/open', data={}, headers=h).status_code for _ in range(3)]
     assert codes == [200, 200, 429]
+
+
+# ── hooked into the server (main.py, edge.py) ────────────────────────────────────────────
+
+def _server(monkeypatch, ip='203.0.113.20'):
+    """The real app, called through the tunnel from `ip` with key alice."""
+    from fastapi.testclient import TestClient
+    from server.main import app
+    monkeypatch.setattr(edge, 'ACCESS_KEYS', {'sekrit': 'alice'})
+    c = TestClient(app, client=('127.0.0.1', 5555))
+    c.headers.update({'cf-connecting-ip': ip, 'x-access-token': 'sekrit'})
+    return c
+
+
+def test_server_serves_live_sessions_through_the_edge(ex, monkeypatch):
+    with _server(monkeypatch) as c:
+        sid = c.post('/translate/live/open', data={'config': '{}'}).json()['session']
+        r = c.post('/translate/live/add', data={'session': sid},
+                   files=[('image', ('a.png', PNG + b'0', 'image/png'))])
+        assert r.json() == {'indexes': [0], 'pages': 1}
+        meta, frames = _poll_until(c, {}, sid, lambda m: m['done'] == 1)
+        assert [(i, p) for st, _, i, p in frames if st == 5] == [(0, PNG + b'0')]
+        assert ls.find(sid, 'key:alice') is not None, 'the session is the key\'s'
+        c.headers['x-access-token'] = 'wrong'
+        assert c.post('/translate/live/poll', data={'session': sid}).status_code == 401
+
+
+def test_an_open_session_counts_toward_the_job_caps(ex, monkeypatch):
+    monkeypatch.setattr(edge, 'MAX_JOBS_PER_IP', 1)
+    with _server(monkeypatch) as c:
+        assert c.post('/translate/live/open', data={}).status_code == 200
+        r = c.post('/translate/live/open', data={})
+        assert r.status_code == 429 and 'already have a translation running' in r.json()['detail']
+    assert edge.check_admission('203.0.113.20', 1) is not None, 'nor may a gallery start'
+    monkeypatch.setattr(edge, 'MAX_LIVE_JOBS', 1)
+    assert edge.check_admission('198.51.100.7', 1)[0] == 503, 'it holds a place on the server'
+
+
+def test_a_session_with_a_batch_running_is_still_one_job(ex, monkeypatch):
+    monkeypatch.setattr(edge, 'MAX_JOBS_PER_IP', 2)
+    ex.gate = asyncio.Event()
+    with _server(monkeypatch) as c:
+        sid = c.post('/translate/live/open', data={}).json()['session']
+        c.post('/translate/live/add', data={'session': sid}, files=[('image', ('a.png', PNG, 'image/png'))])
+        _poll_until(c, {}, sid, lambda m: m['sent'] == 1 and ex.chunks)
+        assert gj.live_jobs_for_ip('203.0.113.20') == 1 and ls.idle_count('203.0.113.20') == 0
+        assert c.post('/translate/live/open', data={}).status_code == 200, 'room for one more'
+        assert c.post('/translate/live/open', data={}).status_code == 429
+        c.portal.call(ex.gate.set)

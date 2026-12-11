@@ -120,6 +120,10 @@ PUBLIC_PATHS = {
     '/translate/gallery/poll',
     '/translate/gallery/cancel',
     '/translate/gallery/resolve',
+    '/translate/live/open',
+    '/translate/live/add',
+    '/translate/live/poll',
+    '/translate/live/close',
     '/capabilities',
     '/stats',
 }
@@ -311,13 +315,15 @@ def check_admission(ip: str, pages: int, plan: str = '') -> tuple[int, str] | No
     """Gate creating a NEW job for an external client. Returns (status, detail) to reject,
     None to admit. Counting the start happens here, so only admitted jobs consume quota.
     `plan` is the caller's account plan, if its key is an account's."""
-    from server import gallery_jobs
+    from server import gallery_jobs, live_sessions
     if pages > MAX_PAGES_PER_JOB:
         return 413, f'too many pages (max {MAX_PAGES_PER_JOB} per translation)'
-    live = gallery_jobs.live_job_count()
+    # An open live session is one job for as long as it is open, whether or not a batch of its
+    # pages is in the scheduler right now.
+    live = gallery_jobs.live_job_count() + live_sessions.idle_count()
     if live >= MAX_LIVE_JOBS:
         return 503, f'server is at capacity ({live} jobs queued) — try again in ~{live * 2} min'
-    if plan not in PLANS_WITHOUT_JOB_CAP and gallery_jobs.live_jobs_for_ip(ip) >= MAX_JOBS_PER_IP:
+    if plan not in PLANS_WITHOUT_JOB_CAP and gallery_jobs.live_jobs_for_ip(ip) + live_sessions.idle_count(ip) >= MAX_JOBS_PER_IP:
         return 429, 'you already have a translation running — wait for it to finish'
     q = _starts.setdefault(ip, deque())
     now = time.time()

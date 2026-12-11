@@ -31,6 +31,7 @@ from server import stats
 from server.instance import ExecutorInstance, executor_instances
 from server.myqueue import task_queue, running_galleries, GalleryQueueElement
 from server import gallery_jobs
+from server import live_routes
 from server.feedback import router as feedback_router
 from server.feedback_review import router as feedback_review_router
 from server.request_extraction import get_ctx, while_streaming, start_gallery_job, TranslateRequest, BatchTranslateRequest, get_batch_ctx
@@ -419,6 +420,7 @@ async def cancel_gallery(job_token: str = Form(...)):
 
 app.add_api_route('/benchmark/gallery/poll', poll_gallery, methods=['POST'], tags=['benchmark'])
 app.add_api_route('/benchmark/gallery/cancel', cancel_gallery, methods=['POST'], tags=['benchmark'])
+app.include_router(live_routes.make_router(parse_config))
 
 
 @app.post("/queue-size", response_model=int, tags=["api", "json"])
