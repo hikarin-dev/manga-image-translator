@@ -1773,6 +1773,16 @@ class MangaTranslator:
             if _is_m2e:
                 # manga2eng renders in comic caps; Shiori hybrid retains Shiori's wording.
                 hints['caps'] = True
+            # The face the renderer lettered in, where the reader can fetch it, and the weight
+            # and slant it put on a face that has none of its own.
+            face = getattr(r, '_drawn_face', None)
+            if face:
+                hints['font'] = dict(face)
+            bold, italic = getattr(r, '_drawn_faux', (False, False))
+            if bold:
+                hints['bold'] = True
+            if italic:
+                hints['italic'] = True
             try:
                 # One fg/bg pair, always the colors the render pass actually drew with:
                 # renderers that record them (_drawn_fg/_drawn_bg) win over the OCR-derived

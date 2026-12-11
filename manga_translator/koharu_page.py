@@ -29,6 +29,7 @@ from .config import Detector
 from .detection import detector_cache, dispatch as dispatch_detection, get_detector
 from .inpainting import inpainter_cache
 from .ocr import get_ocr
+from .rendering import koharu_files
 from .stages import lined
 from .utils import ModelWrapper
 from .utils.executors import run_cpu
@@ -50,7 +51,6 @@ def new_book():
     global _installed
     import shiori_koharu
     if not _installed:
-        from .rendering import koharu_files
         koharu_files.install()
         _installed = True
     return shiori_koharu.Book()
@@ -242,6 +242,9 @@ def _drawn(text: Text, drawn: dict):
         # Without a stroke the width says so; the colour is then never drawn.
         text._drawn_bg = drawn['stroke'] or (255, 255, 255)
         text._drawn_stroke_width = float(drawn['stroke_width'])
+    if drawn.get('font'):
+        text._drawn_face = koharu_files.face(drawn['font'])
+        text._drawn_faux = (bool(drawn.get('bold')), bool(drawn.get('italic')))
     text._drawn_line_height = float(drawn['line_height'])
     text.alignment = {'start': 'left', 'end': 'right'}.get(drawn['align'], drawn['align'])
 

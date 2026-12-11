@@ -73,6 +73,25 @@ def test_hybrid_study_payload_preserves_paint_without_manga2eng_caps(translator)
     assert not style.get('caps')
 
 
+def test_a_lettered_face_reaches_the_reader_with_where_to_fetch_it(translator):
+    config, ctx = context(Renderer.shioriV2)
+    ctx.img_rendered = ctx.img_inpainted.copy()
+    r = ctx.text_regions[0]
+    face = {'name': 'AshcanBB-Bold', 'url': 'https://example.test/fonts/Ashcan%20BB%20Bold.otf',
+            'weight': 700, 'style': 'normal'}
+    r._drawn_face, r._drawn_faux = face, (False, True)
+    style = asyncio.run(translator._build_bubble_overlays(ctx, config, mode='text_only'))['bubbles'][0]['style']
+    assert style['font'] == face
+    assert style['italic'] is True and 'bold' not in style, 'only the slant the renderer put on is said'
+
+
+def test_a_text_lettered_in_no_known_face_names_none(translator):
+    config, ctx = context(Renderer.shioriV2)
+    ctx.img_rendered = ctx.img_inpainted.copy()
+    style = asyncio.run(translator._build_bubble_overlays(ctx, config, mode='text_only'))['bubbles'][0]['style']
+    assert 'font' not in style and 'bold' not in style and 'italic' not in style
+
+
 def test_the_original_is_sized_by_its_lines_and_stays_on_the_page(translator):
     """The line is 170 by 100, so its glyphs are about 94 across, whatever size the region was
     given; and its eight narrow glyphs, four ems, can't be set larger than the line is long."""
